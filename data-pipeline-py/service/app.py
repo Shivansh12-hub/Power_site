@@ -8,9 +8,18 @@ from pydantic import BaseModel, Field
 
 from extract_borders import compute_border_for_point, load_india_borders
 from extract_city_distance import compute_city_distance_for_point, load_indian_major_cities
+from extract_elevation import (
+    DEFAULT_SRTM_PATH,
+    ensure_local_srtm,
+    extract_elevation_and_slope_for_point,
+)
 from extract_grid_infra import extract_grid_infra_for_cell
 from extract_land_cover import DEFAULT_WORLDCOVER_PATH, ensure_local_worldcover, extract_land_cover_for_cell
-from extract_population import compute_population_for_cell, ensure_worldpop_raster
+from extract_population import (
+    compute_local_population_density_for_point,
+    compute_population_for_cell,
+    ensure_worldpop_raster,
+)
 from extract_seismic_zone import (
     compute_seismic_zone_for_point,
     ensure_seismic_shapefile,
@@ -19,7 +28,7 @@ from extract_seismic_zone import (
 from extract_solar_wind import fetch_gsa_ghi_daily
 from extract_water import compute_water_for_cell, load_water_layers
 from geo_utils import DEFAULT_GRID_N, build_50km_cell_bounds, build_cell_sample_points
-from live_apis import fetch_elevation_and_slope, fetch_nasa_power_point
+from live_apis import fetch_nasa_power_point
 
 DATA_DIR = Path("/app/data")
 
@@ -42,6 +51,7 @@ async def lifespan(app: FastAPI):
     )
     worldpop_path = ensure_worldpop_raster(DATA_DIR / "worldpop" / "ind_pd_2020_1km_UNadj.tif")
     worldcover_path = ensure_local_worldcover(DEFAULT_WORLDCOVER_PATH)
+    srtm_path = ensure_local_srtm(DEFAULT_SRTM_PATH)
 
     app.state.layers = {
         "ne_coast": water_layers["ne_coast"],
@@ -51,6 +61,7 @@ async def lifespan(app: FastAPI):
         "seismic_zones": seismic_zones,
         "worldpop_path": worldpop_path,
         "worldcover_path": worldcover_path,
+        "srtm_path": srtm_path,
     }
     app.state.startup_ms = round((time.perf_counter() - t0) * 1000.0, 1)
     yield
@@ -88,6 +99,7 @@ def health():
             "seismic_polygons": len(layers["seismic_zones"]),
             "worldpop_raster": layers["worldpop_path"].name,
             "worldcover_raster": layers["worldcover_path"].name,
+            "srtm_raster": layers["srtm_path"].name,
         },
     }
 
@@ -106,10 +118,12 @@ def score_point(req: ScorePointRequest):
     sample_pts = build_cell_sample_points(cell, DEFAULT_GRID_N)
 
     # Execute independent live API calls and geospatial lookups concurrently
-    with ThreadPoolExecutor(max_workers=10) as pool:
+    with ThreadPoolExecutor(max_workers=11) as pool:
         fut_solar = pool.submit(_timed, fetch_gsa_ghi_daily, lat, lon)
         fut_nasa = pool.submit(_timed, fetch_nasa_power_point, lat, lon)
-        fut_terrain = pool.submit(_timed, fetch_elevation_and_slope, lat, lon)
+        fut_terrain = pool.submit(
+            _timed, extract_elevation_and_slope_for_point, lat, lon, layers["srtm_path"]
+        )
         fut_lc = pool.submit(
             _timed,
             extract_land_cover_for_cell,
@@ -137,6 +151,13 @@ def score_point(req: ScorePointRequest):
         fut_pop = pool.submit(
             _timed, compute_population_for_cell, sample_pts, layers["worldpop_path"]
         )
+        fut_pop_local = pool.submit(
+            _timed,
+            compute_local_population_density_for_point,
+            lat,
+            lon,
+            layers["worldpop_path"],
+        )
         fut_city = pool.submit(
             _timed, compute_city_distance_for_point, lon, lat, layers["cities"]
         )
@@ -154,6 +175,7 @@ def score_point(req: ScorePointRequest):
         ok_grid, grid_res, err_grid, ms_grid = fut_grid.result()
         ok_water, water_res, err_water, ms_water = fut_water.result()
         ok_pop, pop_res, err_pop, ms_pop = fut_pop.result()
+        ok_pop_local, pop_local_res, err_pop_local, ms_pop_local = fut_pop_local.result()
         ok_city, city_res, err_city, ms_city = fut_city.result()
         ok_seis, seis_res, err_seis, ms_seis = fut_seismic.result()
         ok_border, border_res, err_border, ms_border = fut_border.result()
@@ -184,12 +206,12 @@ def score_point(req: ScorePointRequest):
         wind_prov = "unavailable"
         errors["wind_speed"] = err_nasa
 
-    # 3 & 4. Elevation and Slope (OpenTopoData SRTM30m)
+    # 3 & 4. Elevation and Slope (local India SRTM 90m raster)
     if ok_terrain and terrain_res:
         elev_val = terrain_res["elevation"]
         slope_val = terrain_res["slope"]
-        elev_prov = "live_api"
-        slope_prov = "live_api"
+        elev_prov = "live_computed"
+        slope_prov = "live_computed"
         diagnostics["terrain_valid_neighbors"] = terrain_res["valid_neighbors"]
     else:
         elev_val = None
@@ -216,7 +238,7 @@ def score_point(req: ScorePointRequest):
         water_type_prov = "unavailable"
         errors["water"] = err_water
 
-    # 7. Population density (WorldPop 2020 1km 7x7 mean)
+    # 7. Population density (WorldPop 2020 1km 7x7 mean over 50km box & 10km local box)
     if ok_pop and pop_res is not None:
         pop_val = pop_res["population_density"]
         pop_prov = "live_computed"
@@ -225,6 +247,17 @@ def score_point(req: ScorePointRequest):
         pop_val = None
         pop_prov = "unavailable"
         errors["population_density"] = err_pop or "All 49 WorldPop samples returned nodata"
+
+    if ok_pop_local and pop_local_res is not None:
+        pop_local_val = pop_local_res["population_density"]
+        pop_local_prov = "live_computed"
+        diagnostics["population_local_10km"] = pop_local_res
+    else:
+        pop_local_val = None
+        pop_local_prov = "unavailable"
+        errors["population_density_local_10km"] = (
+            err_pop_local or "All 49 local 10km WorldPop samples returned nodata"
+        )
 
     # 8. Major city distance (GeoNames 500k+ cities)
     if ok_city and city_res:
@@ -267,6 +300,9 @@ def score_point(req: ScorePointRequest):
         grid_prov = "live_computed"
         diagnostics["grid_infra"] = {
             "feature_kind": grid_res["feature_kind"],
+            "selection_mode": grid_res.get("selection_mode"),
+            "nearest_voltage_kv": grid_res.get("nearest_voltage_kv"),
+            "min_dist_km": grid_res.get("min_dist_km"),
             "osm_id": grid_res["osm_id"],
             "line_count": grid_res["line_count"],
             "substation_count": grid_res["substation_count"],
@@ -299,6 +335,7 @@ def score_point(req: ScorePointRequest):
         "water_distance_km": water_dist_val,
         "water_type": water_type_val,
         "population_density": pop_val,
+        "population_density_local_10km": pop_local_val,
         "major_city_distance_km": city_val,
         "seismic_zone": seis_val,
         "land_cover_type": lc_val,
@@ -314,6 +351,7 @@ def score_point(req: ScorePointRequest):
         "water_distance_km": water_dist_prov,
         "water_type": water_type_prov,
         "population_density": pop_prov,
+        "population_density_local_10km": pop_local_prov,
         "major_city_distance_km": city_prov,
         "seismic_zone": seis_prov,
         "land_cover_type": lc_prov,
@@ -343,6 +381,7 @@ def score_point(req: ScorePointRequest):
                 "grid_infra_distance_km": ms_grid,
                 "water": ms_water,
                 "population_density": ms_pop,
+                "population_density_local_10km": ms_pop_local,
                 "major_city_distance_km": ms_city,
                 "seismic_zone": ms_seis,
                 "border_distance_km": ms_border,

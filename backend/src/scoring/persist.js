@@ -17,6 +17,7 @@ async function persistCellScores(cellId) {
         water_distance_km,
         water_type,
         population_density,
+        population_density_local_10km,
         major_city_distance_km,
         seismic_zone,
         land_cover_type,

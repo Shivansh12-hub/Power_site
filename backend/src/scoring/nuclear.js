@@ -43,7 +43,9 @@ function isExcludedNuclearLandCover(landCoverType) {
 /**
  * Computes nuclear power plant suitability score (0-100) from cell parameters.
  * Hard exclusions: major_city_distance_km < 30, seismic_zone >= 4,
- * population_density > 150, water_type is null / water_distance_km > 30,
+ * population_density > 150 (50km-cell mean; 10km local measure tested and rejected due to
+ * WorldPop plant-township spikes around existing reactors),
+ * water_type is null / water_distance_km > 30,
  * or non-buildable/ecologically protected land cover (urban, water, wetland, mangrove, snow_ice, protected).
  * Soft weights: water_distance_km 25%, grid_infra_distance_km 20%,
  * border_distance_km 15%, land_cover_type 20%, slope 10%, elevation 10%.

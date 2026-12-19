@@ -1,12 +1,13 @@
 const CELL_PARAMETERS = [
   { name: 'solar_irradiance', unit: 'kWh/m2/day', source: 'Real data: Global Solar Atlas LTA API (annual GHI / 365)' },
   { name: 'wind_speed', unit: 'm/s at 50m', source: 'Real data: NASA POWER climatology (WS50M annual avg; Global Wind Atlas skipped — no point-query JSON API)' },
-  { name: 'elevation & slope', unit: 'meters & degrees', source: 'Real data: OpenTopoData SRTM30m + max 1 km cardinal gradient slope' },
+  { name: 'elevation & slope', unit: 'meters & degrees', source: 'Real data: Local CGIAR-CSI SRTM v4.1 (90m India GeoTIFF) + max 1 km cardinal gradient slope' },
   { name: 'water_distance_km & water_type', unit: "km ('freshwater' | 'coastal' | null)", source: 'Real data: Natural Earth 1:10m coastline & lakes + pre-clipped OSM India rivers GeoJSON (minimum across 7x7 cell grid)' },
-  { name: 'population_density & major_city_distance_km', unit: 'people/km2 & km (500,000+ pop)', source: 'Real data: WorldPop 2020 1 km UN-adjusted (7x7 cell mean) & GeoNames cities15000 (102 Indian 500k+ cities, WGS84 geodesic)' },
+  { name: 'population_density (50km) & population_density_local_10km', unit: 'people/km2', source: 'Real data: WorldPop 2020 1 km UN-adjusted (50 km 7x7 cell mean for Nuclear exclusion + centered ~10 km x 10 km mean as supplementary context)' },
+  { name: 'major_city_distance_km', unit: 'km (500,000+ pop)', source: 'Real data: GeoNames cities15000 (102 Indian 500k+ cities, WGS84 geodesic)' },
   { name: 'seismic_zone', unit: '2–5 (BIS IS 1893 zoning)', source: 'Real vector boundaries: BIS IS 1893:2016 Zones II–V shapefile (data.gov.in via BharAtlas / india-geodata, centroid point-in-polygon)' },
   { name: 'land_cover_type', unit: 'categorical text', source: 'Real data: ESA WorldCover 2021 v200 local India 40m mosaic (7x7 grid mode across ~50 km cell)' },
-  { name: 'grid_infra_distance_km', unit: 'km (nullable)', source: 'Real OSM features: Local PostGIS grid_infrastructure (Geofabrik india-latest.osm.pbf power=line & power=substation with GiST index, 7x7 grid min; unfiltered by kV)' },
+  { name: 'grid_infra_distance_km', unit: 'km (nullable)', source: 'Real OSM features: Local PostGIS grid_infrastructure (Geofabrik india-latest.osm.pbf >=132 kV power=line primary or power=substation fallback, 7x7 grid mean)' },
   { name: 'border_distance_km', unit: 'km (nullable)', source: 'Real data: Natural Earth 1:10m India land borders (WGS84 geodesic distance)' },
 ];
 
@@ -44,7 +45,7 @@ const SCORING_METHODOLOGY = [
   {
     plantType: 'Nuclear',
     exclusions:
-      "major_city_distance_km < 30 km, seismic_zone >= 4, population_density > 150/km2, water_type null / > 30 km, OR urban/water/wetland/mangrove/snow/protected land cover",
+      "major_city_distance_km < 30 km, seismic_zone >= 4, population_density > 150/km2 (50 km mean), water_type null / > 30 km, OR urban/water/wetland/mangrove/snow/protected land cover",
     weights: [
       { param: 'water_distance_km', weight: '25%', detail: 'Inverse linear (freshwater or coastal): <= 2 km (25 pts) to >= 30 km (0 pts)' },
       { param: 'grid_infra_distance_km', weight: '20%', detail: 'Inverse linear: <= 5 km (20 pts) to >= 100 km or null (0 pts)' },
@@ -63,8 +64,9 @@ export default function AboutPage() {
         <h1>About PowerSite</h1>
         <p>
           PowerSite evaluates 50 km × 50 km grid cells (PostgreSQL + PostGIS, SRID 4326) across the
-          Indian subcontinent for Solar, Wind, Hydro, and Nuclear suitability, with historical plant
-          calibration planned via the <code>historical_plants</code> reference table.
+          Indian subcontinent for Solar, Wind, Hydro, and Nuclear suitability, blindly validated
+          against <code>1,201</code> real Indian power plants from the WRI Global Power Plant Database
+          in <code>historical_plants</code>.
         </p>
       </section>
 
@@ -133,17 +135,22 @@ export default function AboutPage() {
             <strong>Data resolution &amp; aggregation caveats (zero placeholder fields remain):</strong>{' '}
             All <code>cell_parameters</code> across both the 34 reference grid cells and live{' '}
             <code>Mode 1</code> queries across India use the same local &amp; live geospatial
-            datasets (Global Solar Atlas, NASA POWER 50 m wind, OpenTopoData SRTM30m, local merged
-            40 m ESA WorldCover 2021, Natural Earth borders &amp; coastlines + OSM India rivers,
-            WorldPop 2020, GeoNames 500k+ cities, BIS IS 1893:2016 seismic polygons, and local
-            PostGIS <code>grid_infrastructure</code> extracted from Geofabrik{' '}
-            <code>india-latest.osm.pbf</code>). Key remaining caveats: OSM grid queries include
-            unfiltered <code>power=line</code> geometries over a 7×7 grid min (yielding 0.00–2.54 km
-            across the 34 reference cells, saturating grid proximity scores at 100%), NASA POWER
-            remains at 50 m / ~50 km resolution pending 100 m Global Wind Atlas rasters, WorldPop
-            50 km means average localized towns across candidate boxes, and Mode 2 ranked filtering
-            still uses the 34 reference grid cells pending full subcontinent gridding and{' '}
-            <code>historical_plants</code> calibration.
+            datasets (Global Solar Atlas, NASA POWER 50 m wind, local CGIAR-CSI SRTM v4.1 90 m
+            DEM, local merged 40 m ESA WorldCover 2021, Natural Earth borders &amp; coastlines +
+            OSM India rivers, WorldPop 2020, GeoNames 500k+ cities, BIS IS 1893:2016 seismic
+            polygons, and local PostGIS <code>grid_infrastructure</code> extracted from Geofabrik{' '}
+            <code>india-latest.osm.pbf</code>). Key remaining caveats: OSM grid distance now filters{' '}
+            <code>power=line</code> to <code>voltage_kv &gt;= 132</code> (falling back to local{' '}
+            <code>power=substation</code> features when no HV line sits within 25 km, averaged over{' '}
+            the 7×7 grid), though substations themselves lack uniform voltage tags; NASA POWER{' '}
+            remains at 50 m / ~50 km resolution pending 100 m Global Wind Atlas rasters; WorldPop{' '}
+            50 km means average localized towns across candidate boxes, and a flat 150/km² density threshold
+            simplifies real Indian AERB exclusion-zone radii (a tighter 10 km WorldPop radius was tested and
+            rejected after post-construction plant/colony disaggregation spikes confounded calibration, leaving
+            the 50 km mean active and keeping 10 km density as display context);{' '}
+            <code>rivers-of-india</code> relation extracts omit some regional hill tributaries; and
+            Mode 2 ranked filtering still uses the 34 reference grid cells pending full subcontinent
+            gridding.
           </li>
           <li>
             <strong>Point inspection only:</strong> Mode 1 evaluates ~50 km × 50 km boxes centered

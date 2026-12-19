@@ -39,6 +39,7 @@ CREATE TABLE IF NOT EXISTS cell_parameters (
   water_distance_km DOUBLE PRECISION NOT NULL,
   water_type TEXT CHECK (water_type IS NULL OR water_type IN ('freshwater', 'coastal')),
   population_density DOUBLE PRECISION NOT NULL,
+  population_density_local_10km DOUBLE PRECISION,
   major_city_distance_km DOUBLE PRECISION,
   seismic_zone INTEGER NOT NULL CHECK (seismic_zone BETWEEN 1 AND 5),
   land_cover_type TEXT NOT NULL,
@@ -83,8 +84,12 @@ CREATE TABLE IF NOT EXISTS grid_infrastructure (
   id SERIAL PRIMARY KEY,
   osm_id TEXT NOT NULL,
   feature_kind TEXT NOT NULL CHECK (feature_kind IN ('power=line', 'power=substation')),
+  voltage_kv DOUBLE PRECISION,
   geom GEOMETRY(Geometry, 4326) NOT NULL,
   CONSTRAINT uq_grid_infrastructure_osm_kind UNIQUE (osm_id, feature_kind)
 );
 
 CREATE INDEX IF NOT EXISTS idx_grid_infrastructure_geom ON grid_infrastructure USING GIST (geom);
+ALTER TABLE grid_infrastructure ADD COLUMN IF NOT EXISTS voltage_kv DOUBLE PRECISION;
+CREATE INDEX IF NOT EXISTS idx_grid_infrastructure_kind_voltage
+  ON grid_infrastructure (feature_kind, voltage_kv);

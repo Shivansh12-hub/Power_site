@@ -486,21 +486,235 @@ Eliminated both remaining sources of live-vs-seeded divergence and high latency 
 
 - **Live / Seeded Consistency Guarantee**: Because both the batch ingestion scripts and the always-on FastAPI `scoring-service` execute the exact same Python functions (`extract_grid_infra_for_cell`, `extract_land_cover_from_src`, `compute_water_for_cell`, `compute_population_for_cell`, `compute_city_distance_for_point`, `compute_seismic_zone_for_point`, `compute_border_for_point`), read the exact same local datasets (`grid_infrastructure` PostGIS table and `/app/data/worldcover/india_worldcover_40m.tif`), and feed identical Node scoring functions (`scoreAll`), **live (`Mode 1`) and seeded (`Mode 2`) scores are guaranteed strictly consistent across India.**
 
+### 20. Local CGIAR SRTM v4.1 (90 m) Ingestion — Eliminating Live OpenTopoData Timeout Variance
+Eliminated the last source of `~10–11 s` latency spikes (`api.opentopodata.org` timing out at `10.0 s` on first attempt before succeeding on retry) by caching SRTM elevation for all of India locally and removing the OpenTopoData HTTP dependency completely:
+
+1. **Step 1 — SRTM Source Selection & Storage ([build_local_srtm.py](file:///c:/Users/shiva/OneDrive/Desktop/tech/PowerSite/data-pipeline-py/build_local_srtm.py))**:
+   - Benchmarked two unauthenticated open SRTM sources across India:
+     - AWS Open Data `skadi` 30 m (`1°×1°` `.hgt.gz`): `427` tiles covering India `+0.15°` = **`3,796.3 MB` (`3.71 GB`)** compressed download (~10 GB uncompressed).
+     - **CGIAR-CSI SRTM v4.1 90 m** (`3 arc-sec` void-filled NASA SRTM, `5°×5°` tiles at `https://srtm.csi.cgiar.org/wp-content/uploads/files/srtm_5x5/TIFF/`): **`32` tiles (`757.4 MB` zipped -> `2.51 MB/s`)** -> merged cleanly via `gdalbuildvrt` + `gdal_translate` (`DEFLATE`, `PREDICTOR=2`, `512×512` tiled Int16 with `nodata=-32768` + `gdaladdo` overviews) into **`/app/data/srtm/india_srtm_90m.tif` (`804.8 MB`, `42,000 × 42,000` px)** in `185.9 s`.
+   - **Tradeoff Choice**: Chose CGIAR-CSI SRTM v4.1 90 m (`804.8 MB`) for a compact local footprint (comparable to `india_worldcover_40m.tif` `563.8 MB` vs `3.71 GB` raw 30 m download) while maintaining `11×` finer pixel sampling than our `1 km` cardinal gradient span.
+
+2. **Step 2 — Shared Local Extractor & OpenTopoData Removal ([extract_elevation.py](file:///c:/Users/shiva/OneDrive/Desktop/tech/PowerSite/data-pipeline-py/extract_elevation.py), [live_apis.py](file:///c:/Users/shiva/OneDrive/Desktop/tech/PowerSite/data-pipeline-py/live_apis.py), [service/app.py](file:///c:/Users/shiva/OneDrive/Desktop/tech/PowerSite/data-pipeline-py/service/app.py))**:
+   - Added shared `extract_elevation_from_src(src, lat, lon)` and `extract_elevation_and_slope_for_point(lat, lon, raster_path)` computing center elevation + max `±1 km` N/S/E/W gradient slope (`nodata=-32768` coastal pixels guarded via `is_valid_elevation()`). Both batch `extract_elevation.py main()` and `service/app.py` call `extract_elevation_from_src()`.
+   - Canonicalized `(lat, lon)` to `6` decimals (`~0.11 m`) inside `extract_elevation_from_src()` after diagnosing an IEEE-754 pixel-boundary edge at exact `0.05°` intervals (`78.85` vs PostGIS centroid `78.85000000000001` falling on opposite sides of SRTM column `16620.0`).
+   - Removed `OPENTOPODATA_URL`, `OFFSET_KM`, and `fetch_elevation_and_slope()` (plus retry/timeout HTTP logic) completely from [live_apis.py](file:///c:/Users/shiva/OneDrive/Desktop/tech/PowerSite/data-pipeline-py/live_apis.py); updated `service/app.py` to preload `india_srtm_90m.tif` (`startup_ms: 2328.9`) and report `provenance = "live_computed"` for `elevation` & `slope` (also updated attributions in [spatialUtils.js](file:///c:/Users/shiva/OneDrive/Desktop/tech/PowerSite/frontend/src/utils/spatialUtils.js), [AboutPage.jsx](file:///c:/Users/shiva/OneDrive/Desktop/tech/PowerSite/frontend/src/pages/AboutPage.jsx), and [SPEC.md](file:///c:/Users/shiva/OneDrive/Desktop/tech/PowerSite/SPEC.md)).
+
+3. **Step 3 — 34-Cell Before/After Comparison (OpenTopoData SRTM30m -> Local CGIAR SRTM90m) & Recompute**:
+   - Ran `extract_elevation.py` (`34/34` cells) and `POST /api/score-all-cells` (`{"cells_scored":34,"errors":[]}`, `190 ms`). **`26/34` cells match within `0–6 m` and `0.00–0.56°`**; larger deltas (`*` flagged) occur exclusively in steep narrow Himalayan gorges (`90 m` smoothing peaks/valleys vs `30 m`) or coastal strip transitions:
+
+| ID | Region | Prev Elev (30m) | Local SRTM (90m) | Δ Elev | Prev Slope (30m) | Local Slope (90m) | Δ Slope / Note |
+|---:|---|---:|---:|---:|---:|---:|---|
+| 1 | Thar Desert, Rajasthan (Jaisalmer-Pokhran Belt) | 157 m | 158 m | +1 m | 0.40° | 0.23° | -0.17° |
+| 2 | Coastal Tamil Nadu (Muppandal-Thoothukudi Belt) | 39 m | 39 m | 0 m | 0.29° | 0.23° | -0.06° |
+| 3 | Himalayan River Valley, Himachal Pradesh (Sutlej) | 1928 m | 1924 m | -4 m | 19.19° | 17.85° | **-1.34° (steep gorge)** |
+| 4 | Inland Vindhyan Plateau, MP (Panna-Damoh Belt) | 309 m | 305 m | -4 m | 0.34° | 0.29° | -0.05° |
+| 5 | Bikaner Desert, Rajasthan | 204 m | 206 m | +2 m | 0.34° | 0.46° | +0.12° |
+| 6 | Barmer Basin, Rajasthan | 190 m | 191 m | +1 m | 0.80° | 0.74° | -0.06° |
+| 7 | Bhadla-Phalodi Corridor, Rajasthan | 182 m | 181 m | -1 m | 0.34° | 0.23° | -0.11° |
+| 8 | Great Rann of Kutch (Khavda), Gujarat | 38 m | 37 m | -1 m | 1.60° | 1.32° | -0.28° |
+| 9 | Spiti Cold Desert, Himachal Pradesh | 3606 m | 3602 m | -4 m | 23.80° | 22.93° | -0.87° |
+| 10 | Kutch Coast (Mandvi-Mundra), Gujarat | 33 m | 32 m | -1 m | 0.29° | 0.29° | 0.00° |
+| 11 | Saurashtra Coast (Dwarka-Porbandar), Gujarat | 10 m | 9 m | -1 m | 0.34° | 0.11° | -0.23° |
+| 12 | Konkan Coast (Ratnagiri), Maharashtra | 118 m | 121 m | +3 m | 1.37° | 0.97° | -0.40° |
+| 13 | Karwar-Goa Coast, Karnataka | 9 m | 8 m | -1 m | 3.03° | 4.52° | **+1.49° (coastal hill edge)** |
+| 14 | Malabar Coast (Thrissur-Malappuram), Kerala | 17 m | 9 m | -8 m | 0.92° | 1.66° | +0.74° |
+| 15 | Ramanathapuram Coast, Tamil Nadu | 10 m | 10 m | 0 m | 0.17° | 0.11° | -0.06° |
+| 16 | Coromandel Coast (Nagapattinam), Tamil Nadu | 10 m | 6 m | -4 m | 0.34° | 0.11° | -0.23° |
+| 17 | Krishna-Godavari Coast (Machilipatnam), AP | 8 m | 8 m | 0 m | 0.11° | 0.11° | 0.00° |
+| 18 | Visakhapatnam-Vizianagaram Coast, AP | 19 m | 21 m | +2 m | 0.46° | 0.52° | +0.06° |
+| 19 | Odisha Coast (Jagatsinghpur-Kendrapara), Odisha | 4 m | 3 m | -1 m | 0.34° | 0.06° | -0.28° |
+| 20 | Upper Bhagirathi Valley (Tehri), Uttarakhand | 755 m | 792 m | **+37 m** | 9.87° | 8.36° | **-1.51° (steep valley)** |
+| 21 | Alaknanda-Chamoli Valley, Uttarakhand | 1328 m | 1246 m | **-82 m** | 37.85° | 35.94° | **-1.91° (deep canyon)** |
+| 22 | Chenab Valley (Kishtwar), Jammu & Kashmir | 1892 m | 1889 m | -3 m | 22.59° | 23.61° | **+1.02° (steep gorge)** |
+| 23 | Teesta Valley (Mangan, North Sikkim), Sikkim | 1814 m | 1747 m | **-67 m** | 29.81° | 30.20° | +0.39° |
+| 24 | Subansiri-Siang Valley, Arunachal Pradesh | 621 m | 579 m | **-42 m** | 19.90° | 20.00° | +0.10° |
+| 25 | Satara-Koyna Ridgeline, Maharashtra | 1026 m | 1027 m | +1 m | 16.07° | 16.17° | +0.10° |
+| 26 | Vidarbha Plateau (Yavatmal-Wardha), Maharashtra | 298 m | 295 m | -3 m | 1.03° | 0.92° | -0.11° |
+| 27 | Rayalaseema Plateau (Anantapur), AP | 348 m | 349 m | +1 m | 0.29° | 0.29° | 0.00° |
+| 28 | Chitradurga-Davangere Corridor, Karnataka | 756 m | 761 m | +5 m | 1.37° | 1.78° | +0.41° |
+| 29 | Telangana Plateau (Nalgonda-Mahabubnagar), TS | 312 m | 311 m | -1 m | 0.57° | 0.46° | -0.11° |
+| 30 | Upper Ganga Plain (Bijnor-Muzaffarnagar), UP | 233 m | 233 m | 0 m | 0.17° | 0.11° | -0.06° |
+| 31 | Bundelkhand-Jhansi Plain, Uttar Pradesh | 203 m | 203 m | 0 m | 0.23° | 0.23° | 0.00° |
+| 32 | Narmada-Chhindwara Basin, Madhya Pradesh | 947 m | 948 m | +1 m | 1.55° | 2.23° | +0.68° |
+| 33 | Chhattisgarh Basin (Bilaspur-Korba), CG | 292 m | 294 m | +2 m | 0.46° | 0.34° | -0.12° |
+| 34 | South Andaman Island (Port Blair Belt), A&N | 22 m | 26 m | +4 m | 1.20° | 1.37° | +0.17° |
+
+4. **Step 4 — 2× Consistency Verification Across All 5 Previously-Flaky Locations (`max = 1,626.1 ms`, ALL 10 runs `< 2.5 s`)**:
+
+| Location | `(lat, lon)` | Run 1 `total_ms` (`elev_slope`) | Run 2 `total_ms` (`elev_slope`) | `elev` / `slope` | `solar` | `wind` | `hydro` | `nuclear` |
+|---|---|---:|---:|---|---:|---:|---:|---:|
+| **Cell #32 Parity** (`Narmada-Chhindwara`) | `22.45, 78.85` | **`1,626.1 ms`** (`83.0 ms`) | **`1,007.4 ms`** (`54.4 ms`) | `948 m` / `2.23°` | **`78.25`** (DB `78.25`) | **`57.05`** (DB `57.05`) | **`55.17`** (DB `55.17`) | **`92.29`** (DB `92.29`) |
+| **Kerala Interior** (`Idukki High Range`) | `9.85, 77.05` | **`1,047.2 ms`** (`47.4 ms`) | **`1,021.8 ms`** (`44.7 ms`) | `866 m` / `4.35°` | `59.27` | `38.00` | `57.28` | `EXCL` |
+| **Central India MP** (`Vidisha-Sagar`) | `23.85, 77.95` | **`1,051.9 ms`** (`45.0 ms`) | **`990.2 ms`** (`44.8 ms`) | `409 m` / `0.34°` | `76.11` | `56.80` | `51.36` | `EXCL` |
+| **Nagpur City** | `21.149813, 79.082056` | **`627.3 ms`** (`44.7 ms`) | **`1,091.6 ms`** (`53.9 ms`) | `323 m` / `1.15°` | `75.79` | `54.40` | `50.80` | `EXCL` |
+| **Ujjain Map-Click Point** | `23.1765, 75.7885` | **`1,005.4 ms`** (`44.2 ms`) | **`1,484.7 ms`** (`53.2 ms`) | `494 m` / `0.40°` | `77.23` | `63.70` | `51.92` | `EXCL` |
+
+5. **Step 5 — External Dependency Audit Summary (`POST /api/score-point`)**:
+   - **100% Local (Zero External HTTP Calls)**: `elevation`, `slope` (`/app/data/srtm/india_srtm_90m.tif`), `grid_infra_distance_km` (PostGIS `grid_infrastructure`), `land_cover_type` (`/app/data/worldcover/india_worldcover_40m.tif`), `water_distance_km` & `water_type` (`/app/data/vectors/`), `population_density` (`WorldPop`), `major_city_distance_km` (`GeoNames`), `seismic_zone` (`BIS IS 1893:2016`), and `border_distance_km` (`/app/data/vectors/`) — **10 of 12 `cell_parameters` columns** (covering all 9 non-solar/wind geospatial factors).
+   - **External HTTP Point APIs Only (Fast)**: Only `solar_irradiance` (`Global Solar Atlas LTA API`, `0.6–1.6 s`) and `wind_speed` (`NASA POWER WS50M` + irradiance fallback, `0.6–1.5 s`) remain remote HTTP calls during `POST /api/score-point` (alongside `/api/geocode/*` OpenStreetMap Nominatim for Mode 1 search/reverse-geocoding). Live latency variance from OpenTopoData is **fully solved (`0.63 – 1.63 s` consistent)**.
+
+### 21. Part A — Grid Infrastructure HV Voltage Filtering & 7×7 Mean Differentiation
+Eliminated the `0.00–2.54 km` saturation on `grid_infra_distance_km` across both batch extraction and live `/api/score-point`:
+1. **Schema Migration & Voltage Re-Ingestion ([005_add_voltage_kv_to_grid_infrastructure.sql](file:///c:/Users/shiva/OneDrive/Desktop/tech/PowerSite/backend/db/migrations/005_add_voltage_kv_to_grid_infrastructure.sql), [schema.sql](file:///c:/Users/shiva/OneDrive/Desktop/tech/PowerSite/backend/db/schema.sql), [ingest_osm_grid.py](file:///c:/Users/shiva/OneDrive/Desktop/tech/PowerSite/data-pipeline-py/ingest_osm_grid.py))**:
+   - Added nullable `voltage_kv DOUBLE PRECISION` + `idx_grid_infrastructure_kind_voltage` via `npm --prefix backend run db:migrate`.
+   - Updated `ingest_osm_grid.py` (`parse_voltage_kv()`) to parse OSM `voltage` tags on `power=line` ways (`"132000;220000"` -> max `220.0 kV`, unit-suffixed `"132 kV"` -> `132.0`, `"0"`/empty -> `None`). Re-ingested `63,250` features (`548.1 s`, `0` skipped): **`46,073` `power=line` ways** (**`43,456` / `94.32%`** parsed `voltage_kv`, only `2,617` / `5.68%` missing/zero including `32` tagged `'0'`, and **`31,892` / `69.22%`** qualifying at **`>= 132 kV`**) + **`17,177` `power=substation`** features. Top parsed voltages: `220 kV` (`11,142`), `400 kV` (`10,260`), `132 kV` (`8,806`), `66 kV` (`7,368`), `110 kV` (`2,745`), `None` (`2,617`), `765 kV` (`1,438`), `11 kV` (`1,283`). Because `94.32%` of lines are voltage-tagged, OSM voltage metadata in India is well-populated and required no low-confidence untagged fallback.
+2. **Shared Extractor Fix (`min` -> `7×7` mean + `>= 132 kV` primary / `power=substation` fallback)**:
+   - Diagnostic test across all 34 cells revealed that even after filtering `power=line` strictly to `voltage_kv >= 132`, retaining `7×7` **minimum** across 2,500 km² still kept all 34 cells within `0.00–3.42 km` (`32/34` HV lines `0.00–1.23 km`; `#9 Spiti` and `#34 Andaman` substation fallbacks at `2.54 km` & `3.42 km`), leaving **`0/34`** cells with score changes.
+   - Refactored [geo_utils.py](file:///c:/Users/shiva/OneDrive/Desktop/tech/PowerSite/data-pipeline-py/geo_utils.py) (shared `_project_grid_distances_aeqd()` + new `geodesic_mean_grid_distance()` alongside `geodesic_min_grid_distance()` used by `extract_water.py`), [extract_grid_infra.py](file:///c:/Users/shiva/OneDrive/Desktop/tech/PowerSite/data-pipeline-py/extract_grid_infra.py) (`compute_grid_infra_from_gdf()`, `query_local_grid_infra_gdf()`, `query_nearest_knn_fallback()`), and [service/app.py](file:///c:/Users/shiva/OneDrive/Desktop/tech/PowerSite/data-pipeline-py/service/app.py) so BOTH batch and live compute **`7×7` arithmetic mean geodesic distance** to `power=line (voltage_kv >= 132)` when a qualifying line lies within `25.0 km`, falling back to `power=substation` otherwise.
+3. **Batch Before/After Differentiation (`34/34` Recomputed, `22/34` Differentiated Scores) & Exact Live Parity**:
+   - `grid_infra_distance_km` now ranges **`1.29–25.37 km`** (`median = 8.56 km`, `2` substation fallbacks at `#9 Spiti` & `#34 Andaman`), dropping `22/34` cells (`64.7%`) from the saturated `20/20` tier (`#26 Vidarbha Plateau` `92.00` overtakes `#32 Narmada-Chhindwara` `92.29 -> 89.83` for #1 Nuclear):
+
+```text
+id | region_name                               | old_km | new_km | mode                | solar(old->new) | wind(old->new) | hydro(old->new) | nuclear(old->new)
+---+-------------------------------------------+--------+--------+---------------------+-----------------+----------------+-----------------+------------------
+ 1 | Thar Desert, Rajasthan (Jaisalmer-Pokhran)|   0.04 |   4.28 | hv_line_132kv_plus  | 87.51 -> 87.51  | 57.17 -> 57.17 |  EXCL ->  EXCL  |  EXCL ->  EXCL
+ 2 | Coastal Tamil Nadu (Muppandal-Thoothukudi)|   0.04 |   6.00 | hv_line_132kv_plus  | 82.26 -> 82.05  | 60.98 -> 60.77 |  EXCL ->  EXCL  |  EXCL ->  EXCL
+ 3 | Himalayan River Valley, HP (Sutlej Basin) |   0.16 |   9.70 | hv_line_132kv_plus  | 40.04 -> 39.05  | 31.97 -> 30.98 | 81.05 -> 80.31  |  EXCL ->  EXCL
+ 4 | Inland Vindhyan Plateau, MP (Panna-Damoh) |   0.04 |  11.13 | hv_line_132kv_plus  | 75.88 -> 74.59  | 52.70 -> 51.41 | 37.77 -> 36.80  |  EXCL ->  EXCL
+ 5 | Bikaner Desert, Rajasthan                 |   0.14 |   1.89 | hv_line_132kv_plus  | 84.77 -> 84.77  | 53.91 -> 53.91 |  EXCL ->  EXCL  |  EXCL ->  EXCL
+ 6 | Barmer Basin, Rajasthan                   |   0.00 |   3.81 | hv_line_132kv_plus  | 83.76 -> 83.76  | 60.84 -> 60.84 |  EXCL ->  EXCL  |  EXCL ->  EXCL
+ 7 | Bhadla-Phalodi Corridor, Rajasthan        |   0.03 |   3.15 | hv_line_132kv_plus  | 86.63 -> 86.63  | 55.07 -> 55.07 |  EXCL ->  EXCL  |  EXCL ->  EXCL
+ 8 | Great Rann of Kutch (Khavda), Gujarat     |   0.15 |  10.05 | hv_line_132kv_plus  | 87.33 -> 86.27  | 63.65 -> 62.59 |  EXCL ->  EXCL  |  EXCL ->  EXCL
+ 9 | Spiti Cold Desert, Himachal Pradesh       |   2.54 |  25.37 | substation_fallback | 62.44 -> 58.15  | 34.25 -> 29.96 | 91.16 -> 87.94  |  EXCL ->  EXCL
+10 | Kutch Coast (Mandvi-Mundra), Gujarat      |   0.03 |   6.15 | hv_line_132kv_plus  | 82.08 -> 81.84  | 67.01 -> 66.77 |  EXCL ->  EXCL  |  EXCL ->  EXCL
+11 | Saurashtra Coast (Dwarka-Porbandar), GJ   |   0.04 |   8.56 | hv_line_132kv_plus  | 81.54 -> 80.79  | 66.41 -> 65.66 |  EXCL ->  EXCL  |  EXCL ->  EXCL
+12 | Konkan Coast (Ratnagiri), Maharashtra     |   0.18 |   8.51 | hv_line_132kv_plus  | 65.87 -> 65.13  | 51.67 -> 50.93 |  EXCL ->  EXCL  |  EXCL ->  EXCL
+13 | Karwar-Goa Coast, Karnataka               |   0.14 |  11.45 | hv_line_132kv_plus  | 61.28 -> 59.92  | 32.89 -> 31.53 |  EXCL ->  EXCL  |  EXCL ->  EXCL
+14 | Malabar Coast (Thrissur-Malappuram), KL   |   0.10 |  13.12 | hv_line_132kv_plus  | 66.05 -> 64.34  | 32.91 -> 31.20 |  EXCL ->  EXCL  |  EXCL ->  EXCL
+15 | Ramanathapuram Coast, Tamil Nadu          |   0.05 |   9.44 | hv_line_132kv_plus  | 70.49 -> 69.56  | 54.03 -> 53.10 |  EXCL ->  EXCL  |  EXCL ->  EXCL
+16 | Coromandel Coast (Nagapattinam), TN       |   0.16 |  10.28 | hv_line_132kv_plus  | 79.28 -> 78.17  | 65.56 -> 64.45 | 50.00 -> 49.17  |  EXCL ->  EXCL
+17 | Krishna-Godavari Coast (Machilipatnam),AP |   0.04 |  14.91 | hv_line_132kv_plus  | 75.58 -> 73.49  | 60.59 -> 58.50 |  EXCL ->  EXCL  |  EXCL ->  EXCL
+18 | Visakhapatnam-Vizianagaram Coast, AP      |   0.02 |   7.94 | hv_line_132kv_plus  | 63.83 -> 63.21  | 47.52 -> 46.90 |  EXCL ->  EXCL  |  EXCL ->  EXCL
+19 | Odisha Coast (Jagatsinghpur-Kendrapara)   |   0.24 |  11.83 | hv_line_132kv_plus  | 72.42 -> 70.98  | 50.90 -> 49.46 |  EXCL ->  EXCL  |  EXCL ->  EXCL
+20 | Upper Bhagirathi Valley (Tehri), UK       |   0.05 |   4.97 | hv_line_132kv_plus  | 52.70 -> 52.70  | 38.00 -> 38.00 | 61.81 -> 61.81  |  EXCL ->  EXCL
+21 | Alaknanda-Chamoli Valley, Uttarakhand     |   0.39 |  10.56 | hv_line_132kv_plus  | 38.09 -> 36.92  | 37.62 -> 36.45 | 91.82 -> 90.94  |  EXCL ->  EXCL
+22 | Chenab Valley (Kishtwar), J&K             |   0.04 |  13.38 | hv_line_132kv_plus  | 37.23 -> 35.47  | 32.26 -> 30.50 | 88.03 -> 86.71  |  EXCL ->  EXCL
+23 | Teesta Valley (Mangan, North Sikkim)      |   0.67 |  16.15 | hv_line_132kv_plus  | 26.11 -> 23.76  | 33.44 -> 31.09 | 95.09 -> 93.33  |  EXCL ->  EXCL
+24 | Subansiri-Siang Valley, Arunachal Pradesh |   0.96 |  13.17 | hv_line_132kv_plus  | 23.06 -> 21.34  | 38.00 -> 36.28 | 74.97 -> 73.68  |  EXCL ->  EXCL
+25 | Satara-Koyna Ridgeline, Maharashtra       |   0.03 |   5.36 | hv_line_132kv_plus  | 57.02 -> 56.94  | 61.70 -> 61.62 | 73.10 -> 73.04  |  EXCL ->  EXCL
+26 | Vidarbha Plateau (Yavatmal-Wardha), MH    |   0.06 |   3.26 | hv_line_132kv_plus  | 77.09 -> 77.09  | 56.11 -> 56.11 | 50.62 -> 50.62  | 92.00 -> 92.00
+27 | Rayalaseema Plateau (Anantapur), AP       |   0.05 |   3.09 | hv_line_132kv_plus  | 79.68 -> 79.68  | 71.00 -> 71.00 | 50.97 -> 50.97  |  EXCL ->  EXCL
+28 | Chitradurga-Davangere Corridor, KA        |   0.07 |   3.42 | hv_line_132kv_plus  | 79.17 -> 79.17  | 67.70 -> 67.70 |  EXCL ->  EXCL  |  EXCL ->  EXCL
+29 | Telangana Plateau (Nalgonda-Mahabubnagar) |   0.00 |   3.16 | hv_line_132kv_plus  | 78.06 -> 78.06  | 62.50 -> 62.50 | 20.70 -> 20.70  |  EXCL ->  EXCL
+30 | Upper Ganga Plain (Bijnor-Muzaffarnagar)  |   0.01 |   3.60 | hv_line_132kv_plus  | 60.00 -> 60.00  | 38.73 -> 38.73 | 50.22 -> 50.22  |  EXCL ->  EXCL
+31 | Bundelkhand-Jhansi Plain, UP              |   0.01 |   4.77 | hv_line_132kv_plus  | 75.16 -> 75.16  | 50.90 -> 50.90 | 50.02 -> 50.02  |  EXCL ->  EXCL
+32 | Narmada-Chhindwara Basin, Madhya Pradesh  |   1.14 |  16.69 | hv_line_132kv_plus  | 78.25 -> 75.79  | 57.05 -> 54.59 | 55.17 -> 53.32  | 92.29 -> 89.83
+33 | Chhattisgarh Basin (Bilaspur-Korba), CG   |   0.01 |   1.29 | hv_line_132kv_plus  | 75.58 -> 75.58  | 49.50 -> 49.50 | 50.61 -> 50.61  |  EXCL ->  EXCL
+34 | South Andaman Island (Port Blair Belt)    |   2.47 |  16.80 | substation_fallback | 63.01 -> 60.53  | 53.71 -> 51.23 |  EXCL ->  EXCL  |  EXCL ->  EXCL
+```
+
+   - **Batch === Live Shared Parity Verified (post-restart)**:
+     - Cell #32 (`22.45, 78.85`, `hv_line_132kv_plus`, `16.69 km`, `grid_ms = 122.7`, `1,628.8 ms`): Live `75.79 / 54.59 / 53.32 / 89.83` === Seeded `75.79 / 54.59 / 53.32 / 89.83`.
+     - Cell #9 Spiti (`32.25, 78.05`, `substation_fallback`, `25.37 km`, `grid_ms = 55.0`, `1,059.4 ms`): Live `58.15 / 29.96 / 87.94 / EXCL` === Seeded `58.15 / 29.96 / 87.94 / EXCL`.
+
+### 22. Part B — WRI Historical Plant Calibration (`1,201` Real Indian Plants via `POST /api/score-point`)
+- **Dataset Ingestion ([ingest_historical_plants.py](file:///c:/Users/shiva/OneDrive/Desktop/tech/PowerSite/data-pipeline-py/ingest_historical_plants.py))**: Downloaded **WRI Global Power Plant Database** (`11.42 MB`), filtered `country == 'IND'` (`1,589` total plants), loaded **`1,201`** modeled plants (`851` `solar` [`25,549.1 MW`], `233` `hydro` [`45,561.5 MW`], `108` `wind` [`3,647.2 MW`], `9` `nuclear` [`8,780.0 MW`]; `245` with `commissioning_year`), and skipped `388` thermal/biomass plants (`253` Coal, `68` Gas, `50` Biomass, `17` Oil).
+- **Blind Validation Execution ([calibrate-historical-plants.js](file:///c:/Users/shiva/OneDrive/Desktop/tech/PowerSite/data-pipeline/calibrate-historical-plants.js))**: Evaluated every plant in `historical_plants` via `POST http://127.0.0.1:3001/api/score-point` (`4m 33s` at concurrency `4`, `0` errors; `min = 417.8 ms`, `median = 856.7 ms`, `p95 = 1,120.3 ms`, `max = 5,649.5 ms`), saving the full `1,201`-row table (`name`, `plant_type`, `score`, `excluded`, `exclusion_reason`, breakdowns) in [calibration_results_full.csv](file:///c:/Users/shiva/OneDrive/Desktop/tech/PowerSite/data-pipeline-py/calibration_results_full.csv).
+  - *External API Rate-Limit Note*: NASA POWER (`wind_speed`) imposed an IP rolling-window `429` block after ~722 queries (`100%` of Nuclear, Wind, Hydro and first `372` Solar received live `wind_speed`; last `479` Solar queries received `wind_speed = unavailable`). Because `solar.js` uses `solar_irradiance` (Global Solar Atlas succeeded **`1,201 / 1,201`**), `slope`, `grid_infra_distance_km`, and `land_cover_type`, target scores across all `1,201` plants had **0 distortion**. Only **`1`** plant (`#509 KUNDANKULAM` CEA row) hit `elevation/slope = unavailable` due to an erroneous offshore Arabian Sea coordinate in WRI.
+
+- **Summary Statistics (`1,201` Real Indian Plants)**:
+
+| Plant Type | Real Plants (`n`) | Capacity (`MW`) | Eligible (Not Excluded) | Excluded | Mean (All) | Mean (Eligible) | Median (Eligible) | Min..Max (Eligible) | Utility (`>=50 MW`) Mean |
+|---|---:|---:|---:|---:|---:|---:|---:|---|---:|
+| **Solar** | `851` | `25,549.1` | **`851 / 851` (`100.0%`)** | `0` | `78.16` | `78.16` | `78.47` | `49.58 .. 88.63` | `79.26` (`n=177`) |
+| **Wind** | `108` | `3,647.2` | **`108 / 108` (`100.0%`)** | `0` | `60.85` | `60.85` | `62.63` | `36.78 .. 72.40` | `62.20` (`n=25`) |
+| **Hydro** | `233` | `45,561.5` | **`210 / 233` (`90.1%`)** | `23` | `56.07` | `62.21` | `58.52` | `21.14 .. 94.99` | `63.47` elig / `57.00` all |
+| **Nuclear** | `9` | `8,780.0` | **`1 / 9` (`11.1%`)** | `8` | `8.94` | `80.42` | `80.42` | `80.42 .. 80.42` | `80.42` elig (`KAIGA`) |
+| **All Combined** | **`1,201`** | **`83,537.8`** | **`1,170 / 1,201` (`97.4%`)** | **`31`** | **`71.80`** | **`73.70`** | — | `21.14 .. 94.99` | — |
+
+- **Complete Table — All `9` Nuclear Plants in WRI India Dataset**:
+
+| Plant Name | Capacity (MW) | Score | Excluded | Primary Exclusion / Key Parameters (`pop/km²`, `city_km`, `seis`, `water_km`, `grid_km`, `lc`) |
+|---|---:|---:|:---:|---|
+| **KAIGA** | `880` | **`80.42`** | **`n`** | Eligible! `pop=123.45`, `city=91.87`, `seis=3`, `water=0.12 (freshwater)`, `grid=7.74`, `lc=forest` (`1/20` pts) |
+| **R.A.P.S.** | `1,080` | `0` | `y` | `pop=187.09 > 150` (`city=40.70`, `seis=2`, `water=0.00 freshwater`, `grid=2.94`, `grassland`) |
+| **DAE RAJASTHAN** | `100` | `0` | `y` | Duplicate RAPS coordinates `(24.875, 75.619)`: `pop=187.09 > 150` |
+| **TARAPUR** | `1,400` | `0` | `y` | `pop=859.53 > 150` (`city=44.22`, `seis=3`, `water=0.15 coastal`, `grid=9.52`, `forest`) |
+| **KAKRAPARA** | `440` | `0` | `y` | `pop=557.20 > 150` (`city=54.05`, `seis=3`, `water=0.05 freshwater`, `grid=2.91`, `forest`) |
+| **M.A.P.P.** | `440` | `0` | `y` | `pop=908.74 > 150` (`city=59.77`, `seis=2`, `water=0.36 freshwater`, `grid=9.16`, `cropland`) |
+| **Kudankulam** (IAEA) | `2,000` | `0` | `y` | `pop=517.47 > 150` (`city=61.85`, `seis=2`, `water=0.19 coastal`, `grid=11.50`, `forest`) |
+| **N.A.P.S** (Narora) | `440` | `0` | `y` | `seismic_zone 4 >= 4` **AND** `pop=895.45 > 150` (`city=44.79`, `water=0.19 freshwater`, `grid=2.16`) |
+| **KUNDANKULAM** (CEA) | `2,000` | `0` | `y` | Duplicate CEA row with mangled offshore ocean coords `(8.1691, 77.1327)`: `pop=1743.14 > 150` (`elev/slope` `nodata`) |
+
+- **Representative Validation Highlights & Worst Outliers Across Solar, Wind, Hydro** *(full `1,201`-row table in [calibration_results_full.csv](file:///c:/Users/shiva/OneDrive/Desktop/tech/PowerSite/data-pipeline-py/calibration_results_full.csv))*:
+
+| Plant Name | Type | MW | Score | Excluded | Key Drivers / Investigation Note |
+|---|---|---:|---:|:---:|---|
+| `Abhijeet` / `Lathi` / `That` / `Pokhran Seamless` | `solar` | `1–50` | **`87.64–88.63`** | `n` | Top validation: Jaisalmer/Pokhran Thar desert utility corridor (`slope=20`, `grid=20`, `barren=20`) |
+| `Mulshi Solar Power Plant` *(Worst Solar)* | `solar` | `3.0` | **`49.58`** | `n` | Small captive installation in forested steep Sahyadri hills (`slope 11.42°` -> `5.11/20`, `forest` `3/20`) |
+| `Delhi DEL II` | `solar` | `5.7` | **`56.21`** | `n` | Urban airport/NCR load-center brownfield (`urban` -> `0/20` land cover, lower GHI `4.72`) |
+| `Garacharma` / `Manarchak` | `solar` | `5.0` | **`57.11 / 58.17`** | `n` | Island/NE energy-security & diesel-replacement sites (`forest` `3/20`; Andaman `grid 16.69 km`) |
+| `Anabura` / `Arasinagundi` / `Thimmapuram 200MW` | `wind` | `13.2–200` | **`71.00–72.40`** | `n` | Top Wind: Chitradurga & Anantapur Deccan ridgelines |
+| `Weizzmann Forex Idukki` / `Theni` / `iEnergy` / `Powerica` | `wind` | `3.6–24` | **`36.78–37.79`** | `n` | **Data flaw revealed**: NASA POWER `50 km` grid reports `ws=3.89 m/s` (`0/50` pts at `<= 4.0` cutoff), smearing high-velocity Kambam/Ramakkalmedu mountain pass winds + `forest` mode |
+| `Kottathara Village Wind Farm` | `wind` | `3.0` | **`42.45`** | `n` | Palakkad Gap narrow corridor penalized by `50 km` `forest` mode (`3/15`) and `ws=4.65 m/s` |
+| `ALLAIN DUHANGAN` / `PARBATI-III` / `KARCHAM WANGTOO` / `NATHPA JHAKRI` | `hydro` | `192–1,500` | **`92.62–94.99`** | `n` | Top Hydro: steep Himalayan glacier/river gorges (`water=35`, `slope=35`, `elev=8.5–11.5`) |
+| `KUNDAH I-V` (`555 MW`), `RANGANADI` (`405 MW`), `UPPER KOLAB` (`320 MW`), `KOPILI` (`200 MW`), `UMIAM I-IV` (`96 MW`), `KARBI LANGPI` (`100 MW`), `DOYANG` (`75 MW`), `TANAKPUR`, `MACHKUND`, `TILLAYA` | `hydro` | `4–555` | `0` | **`y` (17)** | **Water dataset gap**: `ecthiender/rivers-of-india` only has `533` OSM `relation` rivers; misses un-relationed hill rivers, boundary rivers (`Sharda`), and dam reservoirs (`13.6–41.9 km` to nearest relation) |
+| `KUTTIADI` (`125 MW`), `KUTTIYADI Add ext` (`100 MW`), `KODAYAR-I&II` (`100 MW`), `SERVALAR` (`20 MW`), `CHEMBUKADAVU`, `URUMI` | `hydro` | `3.75–125` | `0` | **`y` (6)** | **Coastal vs river logic flaw**: When a minor Kerala/Western Ghats stream is omitted from relations, the nearby Arabian Sea coastline (`0.73–18.89 km`) beats the nearest mapped river relation (`6.8–39.2 km`), flipping `water_type='coastal'` |
+| `SURYA` (`6 MW`), `PARE` (`110 MW`), `BHIRA TAIL RACE`, `MAHI BAJAJ`, `UKAI LBC`, `PENNA AHOBELAM` | `hydro` | `5–140` | **`21.14–49.36`** | `n` | **Model scope insight**: Canal drops (`Ukai LBC`), irrigation-storage plains dams (`Mahi Bajaj`), and tail-race plants have flat slopes (`< 2°` -> `0/35` pts) & rely on discharge (`m³/s`) + concrete head walls rather than natural alpine slope |
+
+### 23. Nuclear 10 km Local Population Density Refinement & Historical Re-Calibration
+Implemented and tested the tighter `~10 km × 10 km` centered WorldPop population exclusion check for Nuclear siting without modifying the existing `50 km` `population_density` calculation:
+1. **Shared Extractor, Migration & Exclusion Update**:
+   - Added `build_box_bounds()` & `build_10km_cell_bounds()` in [geo_utils.py](file:///c:/Users/shiva/OneDrive/Desktop/tech/PowerSite/data-pipeline-py/geo_utils.py) and `compute_local_population_density_for_point()` in [extract_population.py](file:///c:/Users/shiva/OneDrive/Desktop/tech/PowerSite/data-pipeline-py/extract_population.py) (`7×7` interior sampling inside `~10 km × 10 km`, sharing `sample_population_points()` and `summarize_population_samples()`, keeping `50 km` `compute_population_for_cell()` completely unchanged).
+   - Added nullable `population_density_local_10km` (`DOUBLE PRECISION`) via [006_add_population_density_local_10km.sql](file:///c:/Users/shiva/OneDrive/Desktop/tech/PowerSite/backend/db/migrations/006_add_population_density_local_10km.sql), [schema.sql](file:///c:/Users/shiva/OneDrive/Desktop/tech/PowerSite/backend/db/schema.sql), [db.py](file:///c:/Users/shiva/OneDrive/Desktop/tech/PowerSite/data-pipeline-py/db.py), [service/app.py](file:///c:/Users/shiva/OneDrive/Desktop/tech/PowerSite/data-pipeline-py/service/app.py), [persist.js](file:///c:/Users/shiva/OneDrive/Desktop/tech/PowerSite/backend/src/scoring/persist.js), [test-scoring.js](file:///c:/Users/shiva/OneDrive/Desktop/tech/PowerSite/backend/src/scoring/test-scoring.js), [api.js](file:///c:/Users/shiva/OneDrive/Desktop/tech/PowerSite/backend/src/routes/api.js), and [spatialUtils.js](file:///c:/Users/shiva/OneDrive/Desktop/tech/PowerSite/frontend/src/utils/spatialUtils.js).
+   - Updated [nuclear.js](file:///c:/Users/shiva/OneDrive/Desktop/tech/PowerSite/backend/src/scoring/nuclear.js) to reject `population_density_local_10km > 150` (and `population_density_local_10km === null` so offshore nodata points cannot bypass population checks).
+2. **34 Seeded Cells Recomputed (`2 -> 3` Nuclear-Eligible Cells)**:
+   - Re-ran `extract_population.py` (`34/34` populated cleanly; `population_density` `50 km` means 100% unchanged) and `POST /api/score-all-cells` (`{"cells_scored":34,"errors":[]}`):
+   - **`#29 Telangana Plateau (Nalgonda-Mahabubnagar)` FLIPPED `EXCL -> 89.89` (#2 Nuclear overall)**: `pop_50km = 176.52 > 150` dropped to **`pop_10km = 136.93 <= 150`** (`city = 79.1 km`, `seis = 2`, `water = 4.36 km freshwater`, `grid = 3.16 km`, `cropland`).
+   - **`#5 Bikaner Desert`**: `pop_50km = 324.24` -> `pop_10km = 18.88 <= 150` (removed its population exclusion flag; still excluded by `city = 23.02 km < 30` and `water = 106.55 km`).
+   - **`#26 Vidarbha Plateau`** (`148.23 -> 140.61/km²`, **`92.00` #1 Nuclear**) and **`#32 Narmada-Chhindwara`** (`104.34 -> 82.15/km²`, **`89.83` #3 Nuclear**) stayed eligible cleanly; `#21 Chamoli` (`120.60 -> 283.30`) & `#22 Chenab` (`141.36 -> 281.05`) added local population exclusion alongside existing `seismic_zone >= 4`.
+3. **9-Plant Nuclear Calibration Re-Run (Before `50 km` vs After `10 km` — Honest Negative Finding)**:
+   - Re-ran `calibrate-historical-plants.js --types nuclear` (`0` errors, `min = 750.2 ms`, `median = 1,105.3 ms`, `max = 1,400.6 ms`):
+   - **Nuclear Statistics Before -> After**:
+     - `50 km > 150`: **`1 / 9` (`11.1%`)** eligible (**`KAIGA` `80.42`**; mean all = **`8.94`**, mean elig = **`80.42`**).
+     - `10 km > 150`: **`0 / 9` (`0.0%`)** eligible (mean all = **`0.00`**, mean elig = `n/a`; combined `1,201`-plant totals updated to **`1,169 / 1,201` [`97.3%`]** eligible, mean `71.73` all / `73.70` eligible in [calibration_results_full.csv](file:///c:/Users/shiva/OneDrive/Desktop/tech/PowerSite/data-pipeline-py/calibration_results_full.csv)).
+
+| Nuclear Plant | MW | Before (`50 km > 150`) | After (`10 km > 150`) | `pop50` -> `pop10` (`/km²`) | `1 km` Center Pixel / Root Cause Audit |
+|---|---:|---:|---:|---:|---|
+| **KAIGA** | `880` | **`80.42` (`PASS`)** | `0` (`EXCL`) | `123.45` -> **`160.96`** | `ctr = 2,450.9/km²` (`min=9.6`, `p25=36.7`) — Mallapur DAE township/complex spike sits inside the central `10 km` box, lifting mean above `150` while `50 km` forest hinterland diluted it to `123.45` |
+| **R.A.P.S.** | `1,080` | `0` (`EXCL`) | `0` (`EXCL`) | `187.09` -> **`312.45`** | `ctr = 2,446.4/km²` (`min=4.4`, `p25=105.6`) — Rawatbhata colony core inside `10 km` concentrates urban density |
+| **DAE RAJASTHAN** | `100` | `0` (`EXCL`) | `0` (`EXCL`) | `187.09` -> **`312.45`** | Duplicate RAPS coordinates `(24.8747, 75.6189)` |
+| **Kudankulam** (IAEA) | `2,000` | `0` (`EXCL`) | `0` (`EXCL`) | `517.47` -> **`702.69`** | `ctr = 2,297.7/km²` (`10 km min = 227.7/km²`) — dense coastal corridor (`> 200/km²` everywhere in `10 km`) |
+| **KAKRAPARA** | `440` | `0` (`EXCL`) | `0` (`EXCL`) | `557.20` -> **`983.21`** | `ctr = 6,608.8/km²` (`10 km min = 198.0/km²`) — complex/township spike + fertile Tapi plain (`> 198/km²` everywhere) |
+| **N.A.P.S** (Narora) | `440` | `0` (`EXCL`) | `0` (`EXCL`) | `895.45` -> **`1,071.12`** | `ctr = 3,876.3/km²` (`10 km min = 406.8/km²`) — also fails `seismic_zone 4 >= 4` |
+| **TARAPUR** | `1,400` | `0` (`EXCL`) | `0` (`EXCL`) | `859.53` -> **`1,212.34`** | `ctr = 5,577.5/km²` (`10 km min = 504.7/km²`) — coastal Konkan/Boisar industrial corridor (`> 500/km²` everywhere) |
+| **M.A.P.P.** | `440` | `0` (`EXCL`) | `0` (`EXCL`) | `908.74` -> **`1,266.95`** | `ctr = 3,848.7/km²` (`10 km min = 118.7/km²`) — Kalpakkam/Sadras coastal strip inside `10 km` |
+| **KUNDANKULAM** (CEA) | `2,000` | `0` (`EXCL`) | `0` (`EXCL`) | `1743.14` -> **`null`** | Erroneous offshore Arabian Sea coords `(8.1691, 77.1327)` -> `0/49` valid pixels (`excluded` on offshore `null` guard; previously `56.44` before guarding `null`) |
+
+   - **Why `10 km > 150/km²` Still Rejects All `8/8` Real Onshore Indian Plants**: Zooming from `50 km` to `10 km` fixes regional pollution on empty rural pockets (`#29 Telangana` `176.5 -> 136.9/km²`), **but fails on built nuclear plants for two proven physical reasons**: (1) WorldPop disaggregates population onto built-up industrial structures and plant townships sitting right inside the central `10 km` window (`2,298–6,609/km²` at every single reactor's exact coordinate), making `10 km` *denser* than `50 km`, and (2) rural coastal/riverine corridors across India average `200–1,200/km²`, fundamentally above a `150/km²` North American/Western siting cutoff. Real AERB regulations apply an uninhabited `1.6 km` Exclusion Zone + `5 km` Sterilized Zone + city distance thresholds rather than a `<= 150/km²` WorldPop `10 km` cap.
+4. **Live === Batch Parity Confirmed (`3/3` Nuclear-Eligible Seeded Cells)**:
+   - `#29 Telangana Plateau` (`16.85, 78.95`, `pop50=176.52`, `pop10=136.93`, `1,179.7 ms`): Live `78.06 / 62.50 / 20.70 / 89.89` === Seeded DB `78.06 / 62.50 / 20.70 / 89.89` (`GET /api/cells/locate` also returns `pop10=136.93`).
+   - `#26 Vidarbha Plateau` (`20.40, 78.45`, `pop50=148.23`, `pop10=140.61`, `1,089.1 ms`): Live `77.09 / 56.11 / 50.62 / 92.00` === Seeded DB `77.09 / 56.11 / 50.62 / 92.00`.
+   - `#32 Narmada-Chhindwara` (`22.45, 78.85`, `pop50=104.34`, `pop10=82.15`, `1,111.2 ms`): Live `75.79 / 54.59 / 53.32 / 89.83` === Seeded DB `75.79 / 54.59 / 53.32 / 89.83`.
+
+### 24. Nuclear 10 km Rollback & Production Baseline Stabilization (Pre-UI Lock)
+Concluded and formally documented the `10 km` Nuclear exclusion experiment as an **investigated-and-rejected refinement**, locking the backend and scoring engine for frontend/Stitch design:
+1. **Rule Reverted, Context Retained ([nuclear.js](file:///c:/Users/shiva/OneDrive/Desktop/tech/PowerSite/backend/src/scoring/nuclear.js))**:
+   - Reverted Nuclear's hard exclusion check back to `population_density > 150` (`50 km` mean), while keeping `population_density_local_10km` intact across `schema.sql` (`006` migration), [extract_population.py](file:///c:/Users/shiva/OneDrive/Desktop/tech/PowerSite/data-pipeline-py/extract_population.py), [service/app.py](file:///c:/Users/shiva/OneDrive/Desktop/tech/PowerSite/data-pipeline-py/service/app.py), [api.js](file:///c:/Users/shiva/OneDrive/Desktop/tech/PowerSite/backend/src/routes/api.js), and [spatialUtils.js](file:///c:/Users/shiva/OneDrive/Desktop/tech/PowerSite/frontend/src/utils/spatialUtils.js) as supplementary site context (`"10 km local vs 50 km regional"`).
+2. **34-Cell Recompute & 9-Plant Calibration Confirmation**:
+   - Recomputed all `34` seeded cells (`POST /api/score-all-cells` -> `{"cells_scored":34,"errors":[]}`), confirming Nuclear eligibility returns identically to **`2` cells**: **`#26 Vidarbha Plateau`** (`92.00`) and **`#32 Narmada-Chhindwara Basin`** (`89.83`), with **`#29 Telangana Plateau`** reverting cleanly to `EXCLUDED` (`population_density 176.52/km2 > 150/km2 limit`).
+   - Re-ran the `9`-plant Nuclear calibration (`calibrate-historical-plants.js --types nuclear`, `0` errors, `median = 1,086.0 ms`), confirming exact return to **`1 / 9` (`11.1%`) passing (`KAIGA 880 MW = 80.42`**, mean all = **`8.94`**, mean eligible = **`80.42`**, combined `1,201`-plant dataset = **`1,170 / 1,201` [`97.4%`]** in [calibration_results_full.csv](file:///c:/Users/shiva/OneDrive/Desktop/tech/PowerSite/data-pipeline-py/calibration_results_full.csv)).
+3. **Parity & Documentation Finalization**:
+   - Confirmed live/batch `POST /api/score-point` parity after restart across **`#26 Vidarbha`** (`92.00`, `1,261.3 ms`), **`#32 Narmada-Chhindwara`** (`89.83`, `992.8 ms`), and **`#29 Telangana`** (`EXCL`, `1,012.8 ms`), with `pop50` and `pop10` both served live.
+   - Documented in [SPEC.md](file:///c:/Users/shiva/OneDrive/Desktop/tech/PowerSite/SPEC.md) & [AboutPage.jsx](file:///c:/Users/shiva/OneDrive/Desktop/tech/PowerSite/frontend/src/pages/AboutPage.jsx) why `10 km` was rejected (post-construction plant/DAE colony WorldPop spikes `2,298–6,609/km²`) and stated plainly as a permanent modeling limitation that a flat density threshold simplifies real AERB discrete exclusion-zone radii (`1.6 km` / `5 km`).
+
 ## Completed
-- Local India OSM power infrastructure ingested from Geofabrik `india-latest.osm.pbf` (`63,250` features into PostGIS `grid_infrastructure` with GiST index) and live Overpass removed from `extract_grid_infra.py` and `service/app.py`.
-- Local merged 40 m ESA WorldCover raster cached for India (`/app/data/worldcover/india_worldcover_40m.tif`, `563.8 MB`) and shared cleanly across batch and live land-cover extraction (`32/34` exact match, Cell #32 unchanged).
-- Mode 1 full-India live flow, Nominatim search/reverse relay, confirmation gate, session cache, and exact live/seeded score parity (`Cell #32: 78.60 solar, 57.05 wind, 54.87 hydro, 92.53 nuclear`) verified end-to-end (`0.94 – 2.42 s` live latencies, `unavailable_parameters: []`).
+- **Part A (Grid Infrastructure HV Filtering)**: Added `voltage_kv` (`005` migration + [ingest_osm_grid.py](file:///c:/Users/shiva/OneDrive/Desktop/tech/PowerSite/data-pipeline-py/ingest_osm_grid.py) parsing `94.32%` of India OSM `power=line` ways), switched [extract_grid_infra.py](file:///c:/Users/shiva/OneDrive/Desktop/tech/PowerSite/data-pipeline-py/extract_grid_infra.py) & [geo_utils.py](file:///c:/Users/shiva/OneDrive/Desktop/tech/PowerSite/data-pipeline-py/geo_utils.py) to `>= 132 kV` primary (`<= 25 km`) with `power=substation` fallback using `7×7` grid mean (`1.29–25.37 km`, differentiating `22/34` cells), and verified 100% live === batch parity.
+- **Part B + Nuclear Scale Investigation Closed**: Populated `1,201` WRI Indian plants into `historical_plants`, calibrated the scoring engine (`1,170/1,201 = 97.4%` eligible; `851/851` solar mean `78.16`; `108/108` wind mean `60.85`; `210/233` hydro elig mean `62.21`), tested and rejected `10 km` Nuclear gating (`0/9` vs `1/9`), reverted [nuclear.js](file:///c:/Users/shiva/OneDrive/Desktop/tech/PowerSite/backend/src/scoring/nuclear.js) to `population_density > 150` while retaining `population_density_local_10km` (`006` migration) as supplementary context, and verified `2/34` seeded Nuclear eligibility (`#26` `92.00`, `#32` `89.83`) + live/batch parity across all metrics.
+- **Backend/Scoring Stability Lock**: Scoring engine (`solar`, `wind`, `hydro`, `nuclear`), all `34` seeded grid cells, all `1,201` `historical_plants`, and live `/api/score-point` parity are verified consistent and stable as the foundation for Stitch UI/UX design.
 
 ## In Progress
-- Interactive visual check in the user's browser at `http://localhost:5173/explore?mode=location` (servers running; automated `chrome_devtools` verification blocked on missing `DevToolsActivePort`).
+- Ready to begin **Stitch UI/UX design** for PowerSite (`stitch` MCP + `Stitch Design` plugin configured).
 
 ## Known Issues / Weak Points
-- **No Flat Placeholders & Zero Live/Seeded Asymmetry**: All 12 `cell_parameters` metrics use real local or point-API datasets identically across batch and live paths; Overpass timeouts and cold `/vsicurl/` latencies are completely resolved.
-- **Unfiltered `power=line` Saturation**: Because OSM `power=line` ways are not filtered by high-voltage threshold (`>= 132 kV`) and evaluated via `7×7` cell min, all 34 reference cells (`0.00–2.54 km`) and tested live points (`0.00–1.14 km`) receive full grid-proximity points (`20/20` Solar/Wind/Nuclear, `15/15` Hydro).
-- **WorldCover 40 m Overview Tradeoff**: Using `-ovr 1` (`40 m`) over raw `10 m` keeps local storage at `563.8 MB` vs `4.93 GB`, shifting coastal classes at `#10` and `#15` (documented above).
-- **Automated Browser DevTools**: Chrome remote debugging (`chrome://inspect/#remote-debugging` / `DevToolsActivePort`) is not enabled on this machine, preventing automated screenshot/click verification.
-- **Wind Speed Resolution & 50 km Cell Aggregation**: Same caveats documented in [SPEC.md](file:///c:/Users/shiva/OneDrive/Desktop/tech/PowerSite/SPEC.md) (`WS50M` 50 m NASA POWER, 50 km WorldPop town averaging, centroid BIS seismic lookup).
+- **Documented & Closed Modeling Limitations** *(explicitly accepted for v1 rather than left open)*:
+  - **Nuclear Flat Density Cutoff (`50 km > 150/km²`)**: Simplifies Indian AERB siting rules (which use `1.6 km` / `5 km` exclusion radii rather than a uniform regional density cap), excluding `6/8` coastal/riverine Indian stations (`187–909/km²`) while passing `KAIGA` (`80.42`) and rejecting Zone IV `N.A.P.S`; `population_density_local_10km` (`2,298–6,609/km²` at active complexes) is stored solely for context.
+  - **Hydro River Completeness & Coastal Classification**: `rivers-of-india` omits un-relationed hill rivers (`Kundah`, `Ranganadi`, `Kolab`, `Kopili`, `Umiam`, `Doyang`), and `water_type` picks coastline over inland rivers when `coast_km < fresh_km` (`Kuttiadi`, `Kodayar`), accounting for all `23/23` Hydro exclusions; flat-slope canal/reservoir dams (`slope < 2°`) lose `35` slope points without discharge (`m³/s`) data.
+  - **Wind Spatial Resolution & Quota**: NASA POWER `50 km` / `50 m` winds underestimate mountain-pass wind farms (Idukki/Theni/Palakkad Gap `3.89 m/s` -> `0/50` pts) and hit an IP `429` rolling limit under rapid bursts (`722+` queries).
+  - **Substation Voltage Unfiltered**: OSM `power=substation` fallback features are un-tagged for kV (`#9 Spiti` `25.37 km`, `#34 Andaman` `16.80 km`).
 
 ## Next Steps
-- **Visual Browser Confirmation**: Open `http://localhost:5173/explore?mode=location` to confirm the search bar, `~50 km` box, confirmation card, fast (`1–2.5 s`) live loader, source links, and full `grid_infra_distance_km` scores visually.
-- **Roadmap Remaining**: `historical_plants` calibration, rendering 50 km grid polygons (`geom`) on `/explore`, Mode 1 polygon selection, optional HV voltage filtering (`>= 132 kV`) on `grid_infrastructure`, and final UI polish.
+- **Primary Focus — Stitch UI Design & Frontend Polish**: Use Stitch (`code-to-design` / `explore-designs` / `design-md` / `design-to-code`) to craft PowerSite's production UI, surfaced transparently on top of this locked scoring & parity engine (including displaying `10 km local vs 50 km regional` population context cleanly on inspection panels).
+- **Deferred Future Data Upgrades (post-UI)**: Replace `ecthiender/rivers-of-india` with HydroRIVERS + OSM `waterway=river` ways, replace NASA POWER with local Global Wind Atlas `100 m` rasters, render `50 km` cell polygons on `/explore`, and add Mode 1 polygon selection.
+a

@@ -5,6 +5,7 @@ load them into PostGIS grid_infrastructure with a GiST spatial index.
 """
 
 import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -23,6 +24,45 @@ DEFAULT_PBF_PATH = Path(
 BATCH_SIZE = 5000
 
 
+_THOUSANDS_COMMA_RE = re.compile(r"^\d{1,3}(?:,\d{3})+(?:\.\d+)?(?:\s*(?:k?v|mv))?$", re.IGNORECASE)
+_VOLTAGE_TOKEN_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(mv|kv|v)?", re.IGNORECASE)
+
+
+def parse_voltage_kv(raw_voltage: str | None) -> float | None:
+    """
+    Parse an OSM 'voltage' tag (normally in volts, optionally multi-valued like
+    '132000;220000' or unit-suffixed like '132 kV') into maximum kV, or None.
+    """
+    if not raw_voltage:
+        return None
+
+    values_kv = []
+    for chunk in re.split(r"[;/|]+", str(raw_voltage)):
+        chunk = chunk.strip()
+        if not chunk:
+            continue
+        sub_parts = [chunk] if _THOUSANDS_COMMA_RE.match(chunk) else re.split(r"[,]+", chunk)
+        for part in sub_parts:
+            cleaned = part.strip().replace(",", "")
+            for num_str, unit in _VOLTAGE_TOKEN_RE.findall(cleaned):
+                try:
+                    num = float(num_str)
+                except ValueError:
+                    continue
+                if num <= 0:
+                    continue
+                unit_l = (unit or "").lower()
+                if unit_l == "kv":
+                    kv = num
+                elif unit_l == "mv":
+                    kv = num * 1000.0
+                else:
+                    kv = num / 1000.0
+                values_kv.append(kv)
+
+    return round(max(values_kv), 3) if values_kv else None
+
+
 class BatchPostGISWriter:
     def __init__(self, conn, batch_size: int = BATCH_SIZE):
         self.conn = conn
@@ -30,11 +70,11 @@ class BatchPostGISWriter:
         self.buffer = []
         self.inserted_total = 0
 
-    def add(self, osm_id: str, feature_kind: str, geom):
+    def add(self, osm_id: str, feature_kind: str, geom, voltage_kv: float | None = None):
         if geom is None or geom.is_empty:
             return
         wkb_bytes = shapely_wkb.dumps(geom)
-        self.buffer.append((osm_id, feature_kind, psycopg2.Binary(wkb_bytes)))
+        self.buffer.append((osm_id, feature_kind, voltage_kv, psycopg2.Binary(wkb_bytes)))
         if len(self.buffer) >= self.batch_size:
             self.flush()
 
@@ -42,22 +82,23 @@ class BatchPostGISWriter:
         if not self.buffer:
             return
         deduped = {}
-        for osm_id, feature_kind, wkb_bin in self.buffer:
-            deduped[(osm_id, feature_kind)] = (osm_id, feature_kind, wkb_bin)
+        for osm_id, feature_kind, voltage_kv, wkb_bin in self.buffer:
+            deduped[(osm_id, feature_kind)] = (osm_id, feature_kind, voltage_kv, wkb_bin)
         rows = list(deduped.values())
 
         sql = """
-            INSERT INTO grid_infrastructure (osm_id, feature_kind, geom)
+            INSERT INTO grid_infrastructure (osm_id, feature_kind, voltage_kv, geom)
             VALUES %s
             ON CONFLICT (osm_id, feature_kind) DO UPDATE
-            SET geom = EXCLUDED.geom;
+            SET voltage_kv = EXCLUDED.voltage_kv,
+                geom = EXCLUDED.geom;
         """
         with self.conn.cursor() as cur:
             psycopg2.extras.execute_values(
                 cur,
                 sql,
                 rows,
-                template="(%s, %s, ST_SetSRID(ST_GeomFromWKB(%s), 4326))",
+                template="(%s, %s, %s, ST_SetSRID(ST_GeomFromWKB(%s), 4326))",
                 page_size=min(2000, self.batch_size),
             )
         self.conn.commit()
@@ -85,11 +126,14 @@ class Pass1WaysAndSubNodes(osmium.SimpleHandler):
     def __init__(self, rel_way_ids: set[int]):
         super().__init__()
         self.rel_way_ids = rel_way_ids
-        self.line_ways = []       # (way_id, [node_ids])
+        self.line_ways = []       # (way_id, [node_ids], voltage_kv)
         self.sub_ways = []        # (way_id, [node_ids])
         self.rel_way_refs = {}    # way_id -> [node_ids]
         self.sub_nodes = []       # (node_id, lon, lat)
         self.needed_node_ids = set()
+        self.line_voltage_tagged = 0
+        self.line_voltage_untagged = 0
+        self.unparseable_voltage_samples = []
 
     def node(self, n):
         if n.tags.get("power") == "substation" and n.location.valid():
@@ -107,7 +151,15 @@ class Pass1WaysAndSubNodes(osmium.SimpleHandler):
 
         self.needed_node_ids.update(refs)
         if power == "line":
-            self.line_ways.append((w.id, refs))
+            raw_v = w.tags.get("voltage")
+            voltage_kv = parse_voltage_kv(raw_v)
+            if voltage_kv is not None:
+                self.line_voltage_tagged += 1
+            else:
+                self.line_voltage_untagged += 1
+                if raw_v and len(self.unparseable_voltage_samples) < 20:
+                    self.unparseable_voltage_samples.append(raw_v)
+            self.line_ways.append((w.id, refs, voltage_kv))
         elif power == "substation":
             self.sub_ways.append((w.id, refs))
         if need_rel:
@@ -147,10 +199,14 @@ def main():
     p1 = Pass1WaysAndSubNodes(p0.member_way_ids)
     p1.apply_file(str(pbf_path), locations=False)
     print(
-        f"  Pass 1 (tags): lines={len(p1.line_ways):,}, sub_ways={len(p1.sub_ways):,}, "
+        f"  Pass 1 (tags): lines={len(p1.line_ways):,} "
+        f"(voltage_kv parsed={p1.line_voltage_tagged:,}, untagged/unparseable={p1.line_voltage_untagged:,}), "
+        f"sub_ways={len(p1.sub_ways):,}, "
         f"sub_nodes={len(p1.sub_nodes):,}, needed_nodes={len(p1.needed_node_ids):,} ({time.perf_counter() - t1:.1f}s)",
         flush=True,
     )
+    if p1.unparseable_voltage_samples:
+        print(f"  Unparseable/zero raw voltage tag samples: {p1.unparseable_voltage_samples}", flush=True)
 
     # Pass 2: collect coordinates ONLY for nodes belonging to power features
     t2 = time.perf_counter()
@@ -171,11 +227,16 @@ def main():
                   id SERIAL PRIMARY KEY,
                   osm_id TEXT NOT NULL,
                   feature_kind TEXT NOT NULL CHECK (feature_kind IN ('power=line', 'power=substation')),
+                  voltage_kv DOUBLE PRECISION,
                   geom GEOMETRY(Geometry, 4326) NOT NULL,
                   CONSTRAINT uq_grid_infrastructure_osm_kind UNIQUE (osm_id, feature_kind)
                 );
+                ALTER TABLE grid_infrastructure
+                  ADD COLUMN IF NOT EXISTS voltage_kv DOUBLE PRECISION;
                 CREATE INDEX IF NOT EXISTS idx_grid_infrastructure_geom
                   ON grid_infrastructure USING GIST (geom);
+                CREATE INDEX IF NOT EXISTS idx_grid_infrastructure_kind_voltage
+                  ON grid_infrastructure (feature_kind, voltage_kv);
                 TRUNCATE TABLE grid_infrastructure RESTART IDENTITY;
                 """
             )
@@ -188,11 +249,11 @@ def main():
         for nid, lon, lat in p1.sub_nodes:
             writer.add(f"node/{nid}", "power=substation", Point(lon, lat))
 
-        # 2. Power lines
-        for wid, refs in p1.line_ways:
+        # 2. Power lines (with parsed max voltage_kv when present)
+        for wid, refs, voltage_kv in p1.line_ways:
             pts = [coords[r] for r in refs if r in coords]
             if len(pts) >= 2:
-                writer.add(f"way/{wid}", "power=line", LineString(pts))
+                writer.add(f"way/{wid}", "power=line", LineString(pts), voltage_kv=voltage_kv)
             else:
                 skipped += 1
 
@@ -239,18 +300,35 @@ def main():
             cur.execute("ANALYZE grid_infrastructure;")
             cur.execute(
                 """
-                SELECT feature_kind, COUNT(*) AS cnt
+                SELECT
+                  feature_kind,
+                  COUNT(*) AS total,
+                  COUNT(voltage_kv) AS with_voltage_kv,
+                  COUNT(*) FILTER (WHERE voltage_kv >= 132) AS hv_132_plus
                 FROM grid_infrastructure
                 GROUP BY feature_kind
                 ORDER BY feature_kind;
                 """
             )
             summary = cur.fetchall()
+            cur.execute(
+                """
+                SELECT voltage_kv, COUNT(*)
+                FROM grid_infrastructure
+                WHERE feature_kind = 'power=line'
+                GROUP BY voltage_kv
+                ORDER BY COUNT(*) DESC
+                LIMIT 15;
+                """
+            )
+            top_voltages = cur.fetchall()
         conn.commit()
 
         dt = time.perf_counter() - t0
         print(
-            f"\nIngested {writer.inserted_total:,} features (skipped={skipped}) in {dt:.1f}s | summary={summary}",
+            f"\nIngested {writer.inserted_total:,} features (skipped={skipped}) in {dt:.1f}s\n"
+            f"  summary={summary}\n"
+            f"  top_line_voltages_kv={top_voltages}",
             flush=True,
         )
     finally:

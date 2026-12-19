@@ -33,6 +33,7 @@ def fetch_grid_cells(conn):
             cp.water_distance_km,
             cp.water_type,
             cp.population_density,
+            cp.population_density_local_10km,
             cp.major_city_distance_km,
             cp.seismic_zone,
             cp.land_cover_type,

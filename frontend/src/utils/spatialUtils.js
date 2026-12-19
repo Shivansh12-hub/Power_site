@@ -79,14 +79,14 @@ export const PARAMETER_METADATA = {
   elevation: {
     label: 'Elevation',
     unit: 'm',
-    sourceName: 'OpenTopoData SRTM30m',
-    sourceUrl: 'https://www.opentopodata.org',
+    sourceName: 'CGIAR-CSI SRTM v4.1 (90m)',
+    sourceUrl: 'https://srtm.csi.cgiar.org',
   },
   slope: {
     label: 'Terrain Slope',
     unit: '°',
-    sourceName: 'OpenTopoData SRTM30m',
-    sourceUrl: 'https://www.opentopodata.org',
+    sourceName: 'CGIAR-CSI SRTM v4.1 (90m)',
+    sourceUrl: 'https://srtm.csi.cgiar.org',
   },
   water_distance_km: {
     label: 'Water Proximity',
@@ -101,7 +101,13 @@ export const PARAMETER_METADATA = {
     sourceUrl: 'https://www.naturalearthdata.com',
   },
   population_density: {
-    label: 'Population Density',
+    label: 'Population Density (50km)',
+    unit: 'people/km²',
+    sourceName: 'WorldPop India 1km',
+    sourceUrl: 'https://www.worldpop.org',
+  },
+  population_density_local_10km: {
+    label: 'Local Pop. Density (10km)',
     unit: 'people/km²',
     sourceName: 'WorldPop India 1km',
     sourceUrl: 'https://www.worldpop.org',
@@ -127,7 +133,7 @@ export const PARAMETER_METADATA = {
   grid_infra_distance_km: {
     label: 'Grid Infrastructure Dist.',
     unit: 'km',
-    sourceName: 'OSM Overpass',
+    sourceName: 'Local OSM >=132kV / Substations (PostGIS)',
     sourceUrl: 'https://www.openstreetmap.org',
   },
   border_distance_km: {
@@ -147,6 +153,7 @@ export const DISPLAY_PARAMETER_KEYS = [
   'water_type',
   'land_cover_type',
   'population_density',
+  'population_density_local_10km',
   'major_city_distance_km',
   'seismic_zone',
   'grid_infra_distance_km',
