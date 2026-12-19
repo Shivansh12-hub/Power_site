@@ -1,0 +1,71 @@
+services:
+  db:
+    image: postgis/postgis:16-3.4
+    container_name: powersite-postgis
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${PGDATABASE:-powersite}
+      POSTGRES_USER: ${PGUSER:-powersite}
+      POSTGRES_PASSWORD: ${PGPASSWORD:-powersite_dev}
+    ports:
+      - "${PGPORT:-5432}:5432"
+    volumes:
+      - powersite_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${PGUSER:-powersite} -d ${PGDATABASE:-powersite}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  pipeline-py:
+    build:
+      context: ./data-pipeline-py
+      dockerfile: Dockerfile
+    image: powersite-pipeline-py:latest
+    container_name: powersite-pipeline-py
+    profiles: ["pipeline"]
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      PGHOST: db
+      PGPORT: 5432
+      PGDATABASE: ${PGDATABASE:-powersite}
+      PGUSER: ${PGUSER:-powersite}
+      PGPASSWORD: ${PGPASSWORD:-powersite_dev}
+    volumes:
+      - ./data-pipeline-py:/app
+    working_dir: /app
+
+  scoring-service:
+    build:
+      context: ./data-pipeline-py
+      dockerfile: Dockerfile
+    image: powersite-pipeline-py:latest
+    container_name: powersite-scoring-service
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      - "${SCORING_SERVICE_PORT:-8000}:8000"
+    environment:
+      PYTHONUNBUFFERED: "1"
+      PGHOST: db
+      PGPORT: 5432
+      PGDATABASE: ${PGDATABASE:-powersite}
+      PGUSER: ${PGUSER:-powersite}
+      PGPASSWORD: ${PGPASSWORD:-powersite_dev}
+    volumes:
+      - ./data-pipeline-py:/app
+    working_dir: /app
+    command: ["uvicorn", "service.app:app", "--host", "0.0.0.0", "--port", "8000"]
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+
+volumes:
+  powersite_pgdata:

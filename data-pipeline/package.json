@@ -1,0 +1,15 @@
+{
+  "name": "powersite-data-pipeline",
+  "version": "1.0.0",
+  "description": "Data ingestion scripts for PowerSite Indian subcontinent grid cells",
+  "private": true,
+  "scripts": {
+    "generate-grid": "node generate-grid-points.js",
+    "fetch-nasa": "node fetch-nasa-power.js",
+    "fetch-elevation": "node fetch-elevation.js"
+  },
+  "dependencies": {
+    "dotenv": "^18.0.10",
+    "pg": "^8.23.1"
+  }
+}
