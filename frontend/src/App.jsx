@@ -2,6 +2,8 @@ import { BrowserRouter, Navigate, Route, Routes, useLocation } from 'react-route
 import Navbar from './components/Navbar';
 import HomePage from './pages/HomePage';
 import ExplorePage from './pages/ExplorePage';
+import ReportPage from './pages/ReportPage';
+import PlantsPage from './pages/PlantsPage';
 import AboutPage from './pages/AboutPage';
 
 export function AppRoutes() {
@@ -14,6 +16,8 @@ export function AppRoutes() {
       <Routes>
         <Route path="/" element={<HomePage />} />
         <Route path="/explore" element={<ExplorePage />} />
+        <Route path="/explore/report" element={<ReportPage />} />
+        <Route path="/plants" element={<PlantsPage />} />
         <Route path="/about" element={<AboutPage />} />
         <Route path="*" element={<Navigate to="/" replace />} />
       </Routes>

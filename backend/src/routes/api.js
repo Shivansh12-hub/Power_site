@@ -4,6 +4,11 @@ const persistCellScores = require('../scoring/persist');
 const { scoreAll } = require('../scoring');
 
 const VALID_PLANT_TYPES = ['solar', 'wind', 'hydro', 'nuclear'];
+const HISTORICAL_SORT_COLUMNS = {
+  capacity_mw: 'capacity_mw',
+  commissioning_year: 'commissioning_year',
+  name: 'name',
+};
 const PYTHON_SERVICE_URL = (process.env.PYTHON_SERVICE_URL || 'http://127.0.0.1:8000').replace(/\/+$/, '');
 const PYTHON_TIMEOUT_MS = Number(process.env.PYTHON_SERVICE_TIMEOUT_MS || 45000);
 const NOMINATIM_BASE_URL = 'https://nominatim.openstreetmap.org';
@@ -593,6 +598,198 @@ router.get('/geocode/reverse', async (req, res) => {
     return res.status(err.statusCode || 503).json({
       error: 'Reverse geocoding via OpenStreetMap Nominatim failed',
       detail: err.detail || err.message,
+    });
+  }
+});
+
+router.get('/historical-plants/nearby-or-similar', async (req, res) => {
+  const lat = Number(req.query.lat);
+  const lon = Number(req.query.lon);
+  const plantType = parsePlantType(req.query.type);
+
+  if (
+    req.query.lat === undefined ||
+    req.query.lon === undefined ||
+    !Number.isFinite(lat) ||
+    !Number.isFinite(lon) ||
+    lat < -90 ||
+    lat > 90 ||
+    lon < -180 ||
+    lon > 180
+  ) {
+    return res.status(400).json({
+      error: 'Invalid or missing lat/lon query parameters; expected lat in [-90, 90] and lon in [-180, 180]',
+    });
+  }
+
+  if (!plantType) {
+    return res.status(400).json({
+      error: `Invalid or missing type parameter. Expected one of: ${VALID_PLANT_TYPES.join(', ')}`,
+    });
+  }
+
+  let limit = 5;
+  if (req.query.limit !== undefined) {
+    const parsedLimit = Number(req.query.limit);
+    if (!Number.isInteger(parsedLimit) || parsedLimit < 1) {
+      return res.status(400).json({
+        error: 'Invalid limit parameter; expected a positive integer',
+      });
+    }
+    limit = Math.min(parsedLimit, 25);
+  }
+
+  try {
+    const { rows } = await pool.query(
+      `SELECT
+        id,
+        name,
+        plant_type,
+        capacity_mw,
+        commissioning_year,
+        lat,
+        lon,
+        ROUND(
+          (
+            ST_Distance(
+              ST_SetSRID(ST_MakePoint(lon, lat), 4326)::geography,
+              ST_SetSRID(ST_MakePoint($1, $2), 4326)::geography
+            ) / 1000.0
+          )::numeric,
+          2
+        )::double precision AS distance_km
+      FROM historical_plants
+      WHERE plant_type = $3
+      ORDER BY distance_km ASC, capacity_mw DESC, id ASC
+      LIMIT $4`,
+      [lon, lat, plantType, limit]
+    );
+
+    return res.json({
+      lat,
+      lon,
+      type: plantType,
+      limit,
+      plants: rows,
+    });
+  } catch (err) {
+    console.error('Failed to fetch nearby historical plants:', err.message);
+    return res.status(500).json({
+      error: 'Failed to fetch nearby historical plants',
+      detail: err.message,
+    });
+  }
+});
+
+router.get('/historical-plants', async (req, res) => {
+  let plantType = null;
+  if (req.query.type !== undefined && String(req.query.type).trim() !== '' && String(req.query.type).trim().toLowerCase() !== 'all') {
+    plantType = parsePlantType(req.query.type);
+    if (!plantType) {
+      return res.status(400).json({
+        error: `Invalid type parameter. Expected one of: ${VALID_PLANT_TYPES.join(', ')} (or omit for all)`,
+      });
+    }
+  }
+
+  const rawSort = req.query.sort !== undefined ? String(req.query.sort).trim().toLowerCase() : 'capacity_mw';
+  const sortColumn = HISTORICAL_SORT_COLUMNS[rawSort];
+  if (!sortColumn) {
+    return res.status(400).json({
+      error: `Invalid sort parameter. Expected one of: ${Object.keys(HISTORICAL_SORT_COLUMNS).join(', ')}`,
+    });
+  }
+
+  const defaultOrder = rawSort === 'name' ? 'asc' : 'desc';
+  const rawOrder = req.query.order !== undefined ? String(req.query.order).trim().toLowerCase() : defaultOrder;
+  if (rawOrder !== 'asc' && rawOrder !== 'desc') {
+    return res.status(400).json({
+      error: "Invalid order parameter. Expected 'asc' or 'desc'",
+    });
+  }
+  const sortDir = rawOrder === 'asc' ? 'ASC' : 'DESC';
+
+  let limit = 50;
+  if (req.query.limit !== undefined) {
+    const parsedLimit = Number(req.query.limit);
+    if (!Number.isInteger(parsedLimit) || parsedLimit < 1) {
+      return res.status(400).json({
+        error: 'Invalid limit parameter; expected a positive integer',
+      });
+    }
+    limit = Math.min(parsedLimit, 200);
+  }
+
+  let offset = 0;
+  if (req.query.offset !== undefined) {
+    const parsedOffset = Number(req.query.offset);
+    if (!Number.isInteger(parsedOffset) || parsedOffset < 0) {
+      return res.status(400).json({
+        error: 'Invalid offset parameter; expected a non-negative integer',
+      });
+    }
+    offset = parsedOffset;
+  }
+
+  try {
+    const whereClause = plantType ? 'WHERE plant_type = $1' : '';
+    const orderByExpr =
+      sortColumn === 'name'
+        ? `LOWER(name) ${sortDir}, capacity_mw DESC, id ASC`
+        : `${sortColumn} ${sortDir} NULLS LAST, id ASC`;
+
+    const queryParams = plantType ? [plantType, limit, offset] : [limit, offset];
+    const limitIdx = plantType ? '$2' : '$1';
+    const offsetIdx = plantType ? '$3' : '$2';
+
+    const [plantsResult, countsResult] = await Promise.all([
+      pool.query(
+        `SELECT
+          id,
+          name,
+          plant_type,
+          capacity_mw,
+          commissioning_year,
+          lat,
+          lon
+        FROM historical_plants
+        ${whereClause}
+        ORDER BY ${orderByExpr}
+        LIMIT ${limitIdx} OFFSET ${offsetIdx}`,
+        queryParams
+      ),
+      pool.query(
+        `SELECT plant_type, COUNT(*)::integer AS cnt
+        FROM historical_plants
+        GROUP BY plant_type`
+      ),
+    ]);
+
+    const countsByType = { all: 0, solar: 0, wind: 0, hydro: 0, nuclear: 0 };
+    for (const row of countsResult.rows) {
+      if (row.plant_type in countsByType) {
+        countsByType[row.plant_type] = row.cnt;
+      }
+      countsByType.all += row.cnt;
+    }
+
+    const total = plantType ? (countsByType[plantType] || 0) : countsByType.all;
+
+    return res.json({
+      plants: plantsResult.rows,
+      total,
+      counts_by_type: countsByType,
+      type: plantType,
+      sort: rawSort,
+      order: rawOrder,
+      limit,
+      offset,
+    });
+  } catch (err) {
+    console.error('Failed to fetch historical plants:', err.message);
+    return res.status(500).json({
+      error: 'Failed to fetch historical plants',
+      detail: err.message,
     });
   }
 });

@@ -1,5 +1,5 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { useSearchParams } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 import L from 'leaflet';
 import {
   CircleMarker,
@@ -25,6 +25,7 @@ import {
 import {
   DISPLAY_PARAMETER_KEYS,
   PARAMETER_METADATA,
+  PLANT_THEME,
   build50kmBoxBounds,
   formatCacheKey,
   formatParamValue,
@@ -44,14 +45,14 @@ const PLANT_OPTIONS = [
 ];
 
 function getScoreColor(score) {
-  if (score >= 80) return { color: '#14532d', fillColor: '#16a34a' };
-  if (score >= 60) return { color: '#78350f', fillColor: '#eab308' };
-  return { color: '#7c2d12', fillColor: '#f97316' };
+  if (score >= 80) return { color: '#1F4F36', fillColor: '#2F6F4E' };
+  if (score >= 60) return { color: '#7D5112', fillColor: '#B7791F' };
+  return { color: '#7D3B20', fillColor: '#B85A34' };
 }
 
 function formatPlantLabel(plantType) {
   if (!plantType) return '';
-  return plantType.charAt(0).toUpperCase() + plantType.slice(1);
+  return PLANT_THEME[plantType]?.label || plantType.charAt(0).toUpperCase() + plantType.slice(1);
 }
 
 function sortScoresRanked(scores) {
@@ -121,7 +122,7 @@ function MapViewportController({ viewportTarget }) {
   return null;
 }
 
-function ScoreBreakdownList({ scoreBreakdown, unavailableSet }) {
+function ScoreBreakdownList({ scoreBreakdown, unavailableSet, plantAccentKey }) {
   const entries = Object.entries(scoreBreakdown || {});
   if (entries.length === 0) return null;
 
@@ -136,15 +137,13 @@ function ScoreBreakdownList({ scoreBreakdown, unavailableSet }) {
             <div className="param-label-col">
               <span className="param-name">{meta?.label || param}</span>
               {meta?.sourceName && (
-                <a
-                  href={meta.sourceUrl}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="param-source-link"
-                  title={`Data source: ${meta.sourceName}`}
+                <Link
+                  to={meta.aboutAnchor ? `/about${meta.aboutAnchor}` : '/about'}
+                  className={`param-source-link ${plantAccentKey || ''}`}
+                  title={`View data source details: ${meta.sourceName}`}
                 >
-                  {meta.sourceName}
-                </a>
+                  {meta.sourceName} ↗
+                </Link>
               )}
             </div>
             {isUnavailable ? (
@@ -165,8 +164,11 @@ function SiteParametersList({ parameters, unavailableSet }) {
   if (!parameters) return null;
 
   return (
-    <div className="other-plants">
-      <h3>Site Parameters</h3>
+    <section>
+      <div className="panel-section-head">
+        <h3 className="panel-section-title">Site Parameters</h3>
+        <span className="panel-section-meta">50 km cell</span>
+      </div>
       <ul className="breakdown-list">
         {DISPLAY_PARAMETER_KEYS.map((key) => {
           const meta = PARAMETER_METADATA[key];
@@ -179,14 +181,13 @@ function SiteParametersList({ parameters, unavailableSet }) {
               <div className="param-label-col">
                 <span className="param-name">{meta?.label || key}</span>
                 {meta?.sourceName && (
-                  <a
-                    href={meta.sourceUrl}
-                    target="_blank"
-                    rel="noreferrer"
+                  <Link
+                    to={meta.aboutAnchor ? `/about${meta.aboutAnchor}` : '/about'}
                     className="param-source-link"
+                    title={`View data source details: ${meta.sourceName}`}
                   >
-                    {meta.sourceName}
-                  </a>
+                    {meta.sourceName} ↗
+                  </Link>
                 )}
               </div>
               {isUnavailable ? (
@@ -200,7 +201,40 @@ function SiteParametersList({ parameters, unavailableSet }) {
           );
         })}
       </ul>
-    </div>
+    </section>
+  );
+}
+
+function AboutPlantCard({ plantKey }) {
+  const info = PLANT_THEME[plantKey];
+  if (!info) return null;
+
+  return (
+    <section className={`about-plant-card ${plantKey}`} aria-label={`About ${info.label}`}>
+      <div className="about-plant-head">
+        <span
+          className="score-hero-dot"
+          style={{ background: info.accent }}
+          aria-hidden="true"
+        />
+        <h3>About {info.label}</h3>
+      </div>
+
+      <div className="about-plant-block adv">
+        <h4>Advantages</h4>
+        <p>{info.advantages}</p>
+      </div>
+
+      <div className="about-plant-block dis">
+        <h4>Disadvantages</h4>
+        <p>{info.disadvantages}</p>
+      </div>
+
+      <div className="about-plant-block data">
+        <h4>Why Real Data Matters</h4>
+        <p>{info.whyRealDataMatters}</p>
+      </div>
+    </section>
   );
 }
 
@@ -594,6 +628,7 @@ export default function ExplorePage() {
 
       setLocationDetails({
         sourceType: 'seeded',
+        cellId: cell.id,
         title: details.region_name || `Cell #${details.cell_id}`,
         lat: details.lat,
         lon: details.lon,
@@ -659,6 +694,30 @@ export default function ExplorePage() {
             state: 'complete',
           }
         : null;
+
+  const buildReportLinkTarget = (targetPlantType) => {
+    const params = new URLSearchParams({ type: targetPlantType });
+    if (locationDetails?.sourceType === 'seeded' && selectedCellId !== null) {
+      params.set('cell_id', String(selectedCellId));
+      params.set('mode', 'plant');
+    } else if (locationDetails) {
+      params.set('lat', Number(locationDetails.lat).toFixed(5));
+      params.set('lon', Number(locationDetails.lon).toFixed(5));
+      params.set('mode', modeParam);
+    }
+    return `/explore/report?${params.toString()}`;
+  };
+
+  const buildReportRouterState = (targetPlantType) => ({
+    locationDetails,
+    plantType: targetPlantType,
+    cellId: locationDetails?.sourceType === 'seeded' ? selectedCellId : null,
+    fromMode: modeParam,
+  });
+
+  const activePlantTheme = plantType ? PLANT_THEME[plantType] : null;
+  const contextualAboutPlantKey =
+    !inspectMode && plantType ? plantType : rankedAllScores[0]?.plant_type || 'solar';
 
   const showSidePanel =
     selectedCellId !== null ||
@@ -774,7 +833,7 @@ export default function ExplorePage() {
           </div>
         ) : (
           <span className="mode-hint">
-            Mode 2: Choose a plant type to rank and highlight candidate grid cells.
+            Mode 2: Choose a plant type to rank and highlight candidate 50 km grid cells.
           </span>
         )}
 
@@ -887,9 +946,9 @@ export default function ExplorePage() {
                   center={[cell.lat, cell.lon]}
                   radius={9}
                   pathOptions={{
-                    color: '#475569',
-                    fillColor: '#94a3b8',
-                    fillOpacity: 0.4,
+                    color: '#4E483E',
+                    fillColor: '#8E867A',
+                    fillOpacity: 0.45,
                     weight: 2,
                     dashArray: '4 3',
                   }}
@@ -910,8 +969,9 @@ export default function ExplorePage() {
             const numericScore = hasScore ? status.score : 0;
             const palette = hasScore
               ? getScoreColor(numericScore)
-              : { color: '#334155', fillColor: '#64748b' };
+              : { color: '#4E483E', fillColor: '#7C7568' };
             const radius = topRanked ? Math.max(13, Math.round(11 + numericScore / 10)) : 11;
+            const ringColor = activePlantTheme?.accent || '#C88719';
 
             return (
               <Fragment key={`${plantType}-${cell.id}`}>
@@ -921,9 +981,9 @@ export default function ExplorePage() {
                     radius={radius + 5}
                     interactive={false}
                     pathOptions={{
-                      color: '#f59e0b',
+                      color: ringColor,
                       fill: false,
-                      weight: 3,
+                      weight: 2.8,
                       opacity: 0.95,
                     }}
                   />
@@ -932,9 +992,9 @@ export default function ExplorePage() {
                   center={[cell.lat, cell.lon]}
                   radius={radius}
                   pathOptions={{
-                    color: selectedCellId === cell.id ? '#0f172a' : palette.color,
+                    color: selectedCellId === cell.id ? '#1E1D19' : palette.color,
                     fillColor: palette.fillColor,
-                    fillOpacity: 0.85,
+                    fillOpacity: 0.86,
                     weight: selectedCellId === cell.id ? 3 : 2,
                   }}
                   eventHandlers={{ click: onMarkerClick }}
@@ -962,14 +1022,14 @@ export default function ExplorePage() {
                 pathOptions={
                   activeBoxOverlay.state === 'complete'
                     ? {
-                        color: '#0f766e',
-                        fillColor: '#14b8a6',
+                        color: '#134A4C',
+                        fillColor: '#1D6B6E',
                         fillOpacity: 0.14,
                         weight: 2.5,
                       }
                     : {
-                        color: '#2563eb',
-                        fillColor: '#3b82f6',
+                        color: '#1E1D19',
+                        fillColor: '#C88719',
                         fillOpacity: 0.14,
                         weight: 2,
                         dashArray: '6 4',
@@ -981,10 +1041,10 @@ export default function ExplorePage() {
                 radius={7}
                 interactive={false}
                 pathOptions={{
-                  color: activeBoxOverlay.state === 'complete' ? '#0f766e' : '#1d4ed8',
-                  fillColor: activeBoxOverlay.state === 'complete' ? '#2dd4bf' : '#60a5fa',
+                  color: activeBoxOverlay.state === 'complete' ? '#134A4C' : '#1E1D19',
+                  fillColor: activeBoxOverlay.state === 'complete' ? '#1D6B6E' : '#C88719',
                   fillOpacity: 0.95,
-                  weight: 3,
+                  weight: 2.5,
                 }}
               >
                 <Tooltip direction="top">
@@ -1000,59 +1060,164 @@ export default function ExplorePage() {
         </MapContainer>
 
         {!inspectMode && plantType && (
-          <div className="legend-card">
-            <div className="legend-title">{formatPlantLabel(plantType)} Suitability</div>
+          <div className="legend-card" data-plant={plantType}>
+            <div className="legend-head">
+              <div className="legend-title-wrap">
+                <span
+                  className="legend-dot"
+                  style={{ background: activePlantTheme?.accent }}
+                  aria-hidden="true"
+                />
+                <span
+                  className="legend-title"
+                  style={{ color: activePlantTheme?.deep }}
+                >
+                  {formatPlantLabel(plantType)} Suitability
+                </span>
+              </div>
+              <span className="legend-cell-tag">50 km cell</span>
+            </div>
+
             <div className="legend-item">
-              <span className="swatch" style={{ background: '#16a34a' }} />
-              High (80–100)
+              <span className="legend-item-left">
+                <span className="swatch" style={{ background: '#2F6F4E' }} />
+                High
+              </span>
+              <span className="legend-range">80–100</span>
             </div>
             <div className="legend-item">
-              <span className="swatch" style={{ background: '#eab308' }} />
-              Moderate (60–79)
+              <span className="legend-item-left">
+                <span className="swatch" style={{ background: '#B7791F' }} />
+                Moderate
+              </span>
+              <span className="legend-range">60–79</span>
             </div>
             <div className="legend-item">
-              <span className="swatch" style={{ background: '#f97316' }} />
-              Low (&lt; 60)
+              <span className="legend-item-left">
+                <span className="swatch" style={{ background: '#B85A34' }} />
+                Low
+              </span>
+              <span className="legend-range">&lt; 60</span>
+            </div>
+            <div className="legend-item legend-item-divider">
+              <span className="legend-item-left">
+                <span
+                  className="swatch swatch-top-rank"
+                  style={{ borderColor: activePlantTheme?.accent }}
+                />
+                Top 10 Ranked
+              </span>
+              <span
+                className="legend-range-soft"
+                style={{ color: activePlantTheme?.deep }}
+              >
+                Ring
+              </span>
             </div>
             <div className="legend-item">
-              <span className="swatch swatch-top-rank" />
-              Top 10 Ranked Highlight
-            </div>
-            <div className="legend-item">
-              <span className="swatch swatch-excluded" />
-              Excluded / Unsuitable
+              <span className="legend-item-left">
+                <span className="swatch swatch-excluded" />
+                Excluded
+              </span>
+              <span className="legend-range-soft">Hazard / Buffer</span>
             </div>
           </div>
         )}
 
         {showSidePanel && (
           <aside className="detail-panel" aria-label="Cell score details">
-            <div className="detail-header">
-              <h2>
-                {pendingSelection
-                  ? 'Confirm Analysis Area'
-                  : analyzingLive
-                    ? 'Analyzing Location...'
-                    : locationDetails?.title || `Cell #${selectedCellId ?? ''}`}
-              </h2>
-              <button
-                type="button"
-                className="close-btn"
-                onClick={closeDetailPanel}
-                aria-label="Close details"
-              >
-                ×
-              </button>
+            <div className="detail-panel-header">
+              <div className="detail-header">
+                <div>
+                  <span className="detail-kicker">
+                    {pendingSelection
+                      ? 'Pending Selection'
+                      : analyzingLive
+                        ? 'Live Assessment'
+                        : locationDetails?.sourceType === 'live'
+                          ? 'Live Point Analysis'
+                          : 'Selected Analysis Cell'}
+                  </span>
+                  <h2>
+                    {pendingSelection
+                      ? 'Confirm Analysis Area'
+                      : analyzingLive
+                        ? 'Analyzing Location...'
+                        : locationDetails?.title || `Cell #${selectedCellId ?? ''}`}
+                  </h2>
+                  {!pendingSelection && !analyzingLive && !loadingDetails && locationDetails && (
+                    <p className="coords">
+                      {locationDetails.lat.toFixed(4)}°N, {locationDetails.lon.toFixed(4)}°E · ~50 km box
+                    </p>
+                  )}
+                  {pendingSelection && (
+                    <p className="coords">
+                      {pendingSelection.lat.toFixed(4)}°N, {pendingSelection.lon.toFixed(4)}°E
+                    </p>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  className="close-btn"
+                  onClick={closeDetailPanel}
+                  aria-label="Close details"
+                >
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden="true">
+                    <path d="M18 6L6 18M6 6l12 12" />
+                  </svg>
+                </button>
+              </div>
+
+              {!pendingSelection &&
+                !analyzingLive &&
+                !loadingDetails &&
+                !showAllPlantsComparison &&
+                selectedPlantScore && (
+                  <div
+                    className={`score-hero-banner ${
+                      selectedPlantScore.excluded ? 'score-hero-excluded' : ''
+                    }`}
+                    style={
+                      selectedPlantScore.excluded
+                        ? undefined
+                        : {
+                            background: activePlantTheme?.tint,
+                            borderColor: activePlantTheme?.border,
+                            color: activePlantTheme?.deep,
+                          }
+                    }
+                  >
+                    <div className="score-hero-left">
+                      <span
+                        className="score-hero-dot"
+                        style={{
+                          background: selectedPlantScore.excluded
+                            ? '#9B3A2C'
+                            : activePlantTheme?.accent,
+                        }}
+                        aria-hidden="true"
+                      />
+                      <span className="score-hero-label">
+                        {formatPlantLabel(plantType)} Suitability Score
+                      </span>
+                    </div>
+                    <strong className="score-hero-value">
+                      {selectedPlantScore.excluded ? (
+                        'EXCLUDED'
+                      ) : (
+                        <>
+                          {selectedPlantScore.score}{' '}
+                          <span className="score-hero-denom">/ 100</span>
+                        </>
+                      )}
+                    </strong>
+                  </div>
+                )}
             </div>
 
-            {pendingSelection && (
-              <div className="confirm-panel" role="region" aria-label="Location confirmation">
-                <p className="coords">
-                  Selected Point: {pendingSelection.lat.toFixed(4)}°N,{' '}
-                  {pendingSelection.lon.toFixed(4)}°E
-                </p>
-
-                <div className="confirm-card">
+            <div className="detail-panel-body">
+              {pendingSelection && (
+                <div className="confirm-card" role="region" aria-label="Location confirmation">
                   {pendingSelection.resolvingName ? (
                     <p className="confirm-title">
                       Resolving place name via OpenStreetMap Nominatim... (
@@ -1073,9 +1238,9 @@ export default function ExplorePage() {
                   )}
 
                   <p className="confirm-footprint-note">
-                    The dashed <strong>~50 km × 50 km</strong> box on the map shows the exact
-                    area that will be sampled across solar, wind, terrain, water, land cover,
-                    population, seismic, and grid datasets.
+                    The dashed <strong>~50 km × 50 km</strong> box on the map shows the exact area
+                    that will be sampled across solar, wind, terrain, water, land cover, population,
+                    seismic, and grid datasets.
                   </p>
 
                   {liveError && (
@@ -1089,7 +1254,7 @@ export default function ExplorePage() {
                     <button
                       type="button"
                       id="confirm-analyze-btn"
-                      className="btn btn-primary confirm-btn"
+                      className="btn btn-primary"
                       onClick={handleConfirmAndAnalyze}
                       disabled={pendingSelection.resolvingName}
                     >
@@ -1098,146 +1263,190 @@ export default function ExplorePage() {
                     <button
                       type="button"
                       id="choose-different-btn"
-                      className="btn btn-secondary confirm-btn"
+                      className="btn btn-secondary"
                       onClick={handleCancelPending}
                     >
                       Choose a different location
                     </button>
                   </div>
                 </div>
-              </div>
-            )}
+              )}
 
-            {analyzingLive && (
-              <div className="live-loading-card" role="status" aria-live="polite">
-                <div className="live-loading-header">
-                  <span className="spinner-dot" aria-hidden="true" />
-                  <strong>
-                    Analyzing real satellite and government data for this location...
-                  </strong>
-                </div>
-                <p className="live-elapsed">
-                  Elapsed: <strong>{elapsedSeconds.toFixed(1)}s</strong>
-                </p>
-                <p className="confirm-footprint-note">
-                  Evaluating Global Solar Atlas, NASA POWER wind climatology, SRTM30m slope,
-                  ESA WorldCover, WorldPop population density, rivers, BIS seismic zone &amp; OSM
-                  power infrastructure for{' '}
-                  <strong>{analyzingTarget?.placeName || 'selected coordinates'}</strong>.
-                </p>
-              </div>
-            )}
-
-            {!pendingSelection && !analyzingLive && loadingDetails && (
-              <p className="muted">Loading location scores...</p>
-            )}
-
-            {!pendingSelection && !analyzingLive && !loadingDetails && locationDetails && (
-              <>
-                <p className="coords">
-                  Coordinates: {locationDetails.lat.toFixed(4)}°N,{' '}
-                  {locationDetails.lon.toFixed(4)}°E
-                </p>
-
-                {locationDetails.timing && (
-                  <p className="live-timing-note">
-                    {locationDetails.fromSessionCache
-                      ? `Loaded from session cache (live computation took ${formatDurationSeconds(
-                          locationDetails.timing.total_ms
-                        )})`
-                      : `Live satellite & GIS analysis completed in ${formatDurationSeconds(
-                          locationDetails.timing.total_ms
-                        )}`}
+              {analyzingLive && (
+                <div className="live-loading-card" role="status" aria-live="polite">
+                  <div className="live-loading-header">
+                    <span className="spinner-dot" aria-hidden="true" />
+                    <strong>
+                      Analyzing real satellite and government data for this location...
+                    </strong>
+                  </div>
+                  <p className="live-elapsed">
+                    Elapsed: <strong>{elapsedSeconds.toFixed(1)}s</strong>
                   </p>
-                )}
+                  <p className="confirm-footprint-note" style={{ marginBottom: 0 }}>
+                    Evaluating Global Solar Atlas, NASA POWER wind climatology, SRTM 90m slope, ESA
+                    WorldCover, WorldPop population density, rivers, BIS seismic zone &amp; OSM
+                    power infrastructure for{' '}
+                    <strong>{analyzingTarget?.placeName || 'selected coordinates'}</strong>.
+                  </p>
+                </div>
+              )}
 
-                {!showAllPlantsComparison && selectedPlantScore && (
-                  <div className="selected-score-box">
-                    <div className="score-headline">
-                      <span>{formatPlantLabel(plantType)} Score</span>
-                      <strong
-                        className={selectedPlantScore.excluded ? 'badge-excluded' : 'badge-score'}
-                      >
-                        {selectedPlantScore.excluded
-                          ? 'EXCLUDED (0)'
-                          : `${selectedPlantScore.score} / 100`}
-                      </strong>
-                    </div>
+              {!pendingSelection && !analyzingLive && loadingDetails && (
+                <p className="muted">Loading location scores...</p>
+              )}
 
-                    {selectedPlantScore.excluded ? (
-                      <div className="exclusion-box">
-                        <strong>Exclusion Reason:</strong>
-                        <p>{selectedPlantScore.exclusion_reason}</p>
-                      </div>
-                    ) : (
-                      <div className="breakdown-section">
-                        <h3>Score Breakdown</h3>
-                        <ScoreBreakdownList
-                          scoreBreakdown={selectedPlantScore.score_breakdown}
-                          unavailableSet={unavailableSet}
-                        />
-                      </div>
-                    )}
+              {!pendingSelection && !analyzingLive && !loadingDetails && locationDetails && (
+                <>
+                  {locationDetails.timing && (
+                    <p className="live-timing-note">
+                      {locationDetails.fromSessionCache
+                        ? `Loaded from session cache (live computation took ${formatDurationSeconds(
+                            locationDetails.timing.total_ms
+                          )})`
+                        : `Live satellite & GIS analysis completed in ${formatDurationSeconds(
+                            locationDetails.timing.total_ms
+                          )}`}
+                    </p>
+                  )}
 
-                    <div className="other-plants">
-                      <h3>All Plant Types</h3>
-                      <ul className="summary-list">
-                        {rankedAllScores.map((s) => (
-                          <li
-                            key={s.plant_type}
-                            className={s.plant_type === plantType ? 'active-row' : ''}
-                          >
-                            <span>{formatPlantLabel(s.plant_type)}</span>
-                            <span>{s.excluded ? 'Excluded' : `${s.score}`}</span>
-                          </li>
-                        ))}
-                      </ul>
-                    </div>
-
-                    <SiteParametersList
-                      parameters={locationDetails.parameters}
-                      unavailableSet={unavailableSet}
-                    />
-                  </div>
-                )}
-
-                {showAllPlantsComparison && (
-                  <div className="breakdown-section">
-                    <h3>Plant Type Comparison</h3>
-                    <div className="ranked-cards">
-                      {rankedAllScores.map((s, idx) => (
-                        <div
-                          key={s.plant_type}
-                          className={`plant-card ${s.excluded ? 'plant-card-excluded' : ''}`}
-                        >
-                          <div className="score-headline">
-                            <span>
-                              #{idx + 1} {formatPlantLabel(s.plant_type)}
-                            </span>
-                            <strong className={s.excluded ? 'badge-excluded' : 'badge-score'}>
-                              {s.excluded ? 'EXCLUDED (0)' : `${s.score} / 100`}
-                            </strong>
-                          </div>
-                          {s.excluded ? (
-                            <p className="exclusion-inline">{s.exclusion_reason}</p>
-                          ) : (
-                            <ScoreBreakdownList
-                              scoreBreakdown={s.score_breakdown}
-                              unavailableSet={unavailableSet}
-                            />
-                          )}
+                  {!showAllPlantsComparison && selectedPlantScore && (
+                    <>
+                      {selectedPlantScore.excluded ? (
+                        <div className="exclusion-box">
+                          <strong>Exclusion Reason:</strong>
+                          <p>{selectedPlantScore.exclusion_reason}</p>
                         </div>
-                      ))}
-                    </div>
+                      ) : (
+                        <section>
+                          <div className="panel-section-head">
+                            <h3 className="panel-section-title">Score Breakdown</h3>
+                            <span className="panel-section-meta">Weighted pts</span>
+                          </div>
+                          <ScoreBreakdownList
+                            scoreBreakdown={selectedPlantScore.score_breakdown}
+                            unavailableSet={unavailableSet}
+                            plantAccentKey={plantType}
+                          />
+                        </section>
+                      )}
 
-                    <SiteParametersList
-                      parameters={locationDetails.parameters}
-                      unavailableSet={unavailableSet}
-                    />
-                  </div>
-                )}
-              </>
-            )}
+                      <section>
+                        <div className="panel-section-head">
+                          <h3 className="panel-section-title">All Plant Types</h3>
+                        </div>
+                        <div className="plant-summary-grid">
+                          {rankedAllScores.map((s) => {
+                            const theme = PLANT_THEME[s.plant_type];
+                            return (
+                              <div
+                                key={s.plant_type}
+                                className={`plant-summary-chip ${s.plant_type} ${
+                                  s.plant_type === plantType ? 'active-row' : ''
+                                }`}
+                              >
+                                <span className="plant-summary-chip-name">
+                                  <span
+                                    className="plant-summary-dot"
+                                    style={{ background: theme?.accent }}
+                                    aria-hidden="true"
+                                  />
+                                  {formatPlantLabel(s.plant_type)}
+                                </span>
+                                <span
+                                  className={`plant-summary-val ${s.excluded ? 'excluded' : ''}`}
+                                >
+                                  {s.excluded ? 'Excluded' : s.score}
+                                </span>
+                              </div>
+                            );
+                          })}
+                        </div>
+                        <Link
+                          to={buildReportLinkTarget(plantType)}
+                          state={buildReportRouterState(plantType)}
+                          className={`view-report-btn ${plantType}`}
+                        >
+                          View Full {formatPlantLabel(plantType)} Report →
+                        </Link>
+                      </section>
+
+                      <SiteParametersList
+                        parameters={locationDetails.parameters}
+                        unavailableSet={unavailableSet}
+                      />
+
+                      <AboutPlantCard plantKey={contextualAboutPlantKey} />
+                    </>
+                  )}
+
+                  {showAllPlantsComparison && (
+                    <>
+                      <section>
+                        <div className="panel-section-head">
+                          <h3 className="panel-section-title">Plant Type Comparison</h3>
+                          <span className="panel-section-meta">Ranked 0–100</span>
+                        </div>
+                        <div className="ranked-cards">
+                          {rankedAllScores.map((s, idx) => {
+                            const theme = PLANT_THEME[s.plant_type];
+                            return (
+                              <div
+                                key={s.plant_type}
+                                className={`plant-card ${s.plant_type} ${
+                                  s.excluded ? 'plant-card-excluded' : ''
+                                }`}
+                              >
+                                <div className="score-headline">
+                                  <span className="plant-card-title">
+                                    <span
+                                      className="plant-summary-dot"
+                                      style={{ background: s.excluded ? '#9B3A2C' : theme?.accent }}
+                                      aria-hidden="true"
+                                    />
+                                    #{idx + 1} {formatPlantLabel(s.plant_type)}
+                                  </span>
+                                  <strong
+                                    className={
+                                      s.excluded ? 'badge-excluded' : `badge-score ${s.plant_type}`
+                                    }
+                                  >
+                                    {s.excluded ? 'EXCLUDED (0)' : `${s.score} / 100`}
+                                  </strong>
+                                </div>
+                                {s.excluded ? (
+                                  <p className="exclusion-inline">{s.exclusion_reason}</p>
+                                ) : (
+                                  <ScoreBreakdownList
+                                    scoreBreakdown={s.score_breakdown}
+                                    unavailableSet={unavailableSet}
+                                    plantAccentKey={s.plant_type}
+                                  />
+                                )}
+                                <Link
+                                  to={buildReportLinkTarget(s.plant_type)}
+                                  state={buildReportRouterState(s.plant_type)}
+                                  className={`view-report-btn view-report-btn-compact ${s.plant_type}`}
+                                >
+                                  View Full Report →
+                                </Link>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </section>
+
+                      <SiteParametersList
+                        parameters={locationDetails.parameters}
+                        unavailableSet={unavailableSet}
+                      />
+
+                      <AboutPlantCard plantKey={contextualAboutPlantKey} />
+                    </>
+                  )}
+                </>
+              )}
+            </div>
           </aside>
         )}
       </main>

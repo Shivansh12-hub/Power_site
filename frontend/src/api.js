@@ -149,3 +149,30 @@ export async function scorePointLive(lat, lon, { signal } = {}) {
     signal,
   });
 }
+
+export async function fetchHistoricalPlants({
+  type = '',
+  sort = 'capacity_mw',
+  order,
+  limit = 50,
+  offset = 0,
+  signal,
+} = {}) {
+  const params = new URLSearchParams();
+  if (type && type !== 'all') params.set('type', type);
+  if (sort) params.set('sort', sort);
+  if (order) params.set('order', order);
+  params.set('limit', String(limit));
+  params.set('offset', String(offset));
+  return requestJson(`/api/historical-plants?${params.toString()}`, { signal });
+}
+
+export async function fetchNearbyHistoricalPlants({ lat, lon, type, limit = 5, signal } = {}) {
+  const params = new URLSearchParams({
+    lat: String(lat),
+    lon: String(lon),
+    type: String(type),
+    limit: String(limit),
+  });
+  return requestJson(`/api/historical-plants/nearby-or-similar?${params.toString()}`, { signal });
+}
