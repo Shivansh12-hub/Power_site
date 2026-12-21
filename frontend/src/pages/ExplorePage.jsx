@@ -1,5 +1,5 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Link, useSearchParams } from 'react-router-dom';
+import { Link, useLocation, useSearchParams } from 'react-router-dom';
 import L from 'leaflet';
 import {
   CircleMarker,
@@ -239,6 +239,7 @@ function AboutPlantCard({ plantKey }) {
 }
 
 export default function ExplorePage() {
+  const location = useLocation();
   const [searchParams, setSearchParams] = useSearchParams();
   const modeParam = searchParams.get('mode') === 'location' ? 'location' : 'plant';
 
@@ -285,6 +286,7 @@ export default function ExplorePage() {
   const reverseAbortRef = useRef(null);
   const analyzeAbortRef = useRef(null);
   const reverseSeqRef = useRef(0);
+  const prefillHandledKeyRef = useRef(null);
 
   useEffect(() => {
     const nextInspect = modeParam === 'location';
@@ -513,6 +515,48 @@ export default function ExplorePage() {
     },
     [beginPendingSelection]
   );
+
+  // Reuse Mode 1's confirmation -> live scoring flow when arriving from /plants "Analyze This Site"
+  useEffect(() => {
+    if (modeParam !== 'location') {
+      prefillHandledKeyRef.current = null;
+      return;
+    }
+
+    const rawLat = searchParams.get('lat');
+    const rawLon = searchParams.get('lon');
+    const stateLoc = location.state?.preselectLocation || null;
+
+    const lat = rawLat !== null ? Number(rawLat) : Number(stateLoc?.lat);
+    const lon = rawLon !== null ? Number(rawLon) : Number(stateLoc?.lon);
+    if (
+      !Number.isFinite(lat) ||
+      !Number.isFinite(lon) ||
+      lat < -90 ||
+      lat > 90 ||
+      lon < -180 ||
+      lon > 180
+    ) {
+      return;
+    }
+
+    const incomingKey = `${lat.toFixed(6)},${lon.toFixed(6)}`;
+    if (prefillHandledKeyRef.current === incomingKey) {
+      return;
+    }
+    prefillHandledKeyRef.current = incomingKey;
+
+    const initialName = searchParams.get('label') || stateLoc?.name || null;
+    if (initialName) {
+      skipNextAutoSearchRef.current = true;
+      setSearchQuery(initialName);
+    }
+
+    beginPendingSelection(lat, lon, {
+      initialName,
+      fitMap: true,
+    });
+  }, [modeParam, searchParams, location.state, beginPendingSelection]);
 
   const handleSelectSearchSuggestion = (item) => {
     skipNextAutoSearchRef.current = true;

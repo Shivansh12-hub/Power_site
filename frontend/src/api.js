@@ -156,14 +156,19 @@ export async function fetchHistoricalPlants({
   order,
   limit = 50,
   offset = 0,
+  forMap = false,
   signal,
 } = {}) {
   const params = new URLSearchParams();
   if (type && type !== 'all') params.set('type', type);
-  if (sort) params.set('sort', sort);
-  if (order) params.set('order', order);
-  params.set('limit', String(limit));
-  params.set('offset', String(offset));
+  if (forMap) {
+    params.set('for_map', 'true');
+  } else {
+    if (sort) params.set('sort', sort);
+    if (order) params.set('order', order);
+    params.set('limit', String(limit));
+    params.set('offset', String(offset));
+  }
   return requestJson(`/api/historical-plants?${params.toString()}`, { signal });
 }
 

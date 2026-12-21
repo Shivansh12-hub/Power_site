@@ -709,8 +709,11 @@ router.get('/historical-plants', async (req, res) => {
   }
   const sortDir = rawOrder === 'asc' ? 'ASC' : 'DESC';
 
+  const forMapRaw = typeof req.query.for_map === 'string' ? req.query.for_map.trim().toLowerCase() : '';
+  const forMap = forMapRaw === 'true' || forMapRaw === '1';
+
   let limit = 50;
-  if (req.query.limit !== undefined) {
+  if (!forMap && req.query.limit !== undefined) {
     const parsedLimit = Number(req.query.limit);
     if (!Number.isInteger(parsedLimit) || parsedLimit < 1) {
       return res.status(400).json({
@@ -721,7 +724,7 @@ router.get('/historical-plants', async (req, res) => {
   }
 
   let offset = 0;
-  if (req.query.offset !== undefined) {
+  if (!forMap && req.query.offset !== undefined) {
     const parsedOffset = Number(req.query.offset);
     if (!Number.isInteger(parsedOffset) || parsedOffset < 0) {
       return res.status(400).json({
@@ -738,13 +741,26 @@ router.get('/historical-plants', async (req, res) => {
         ? `LOWER(name) ${sortDir}, capacity_mw DESC, id ASC`
         : `${sortColumn} ${sortDir} NULLS LAST, id ASC`;
 
-    const queryParams = plantType ? [plantType, limit, offset] : [limit, offset];
-    const limitIdx = plantType ? '$2' : '$1';
-    const offsetIdx = plantType ? '$3' : '$2';
-
-    const [plantsResult, countsResult] = await Promise.all([
-      pool.query(
-        `SELECT
+    let plantsQuerySql;
+    let queryParams;
+    if (forMap) {
+      plantsQuerySql = `SELECT
+          id,
+          name,
+          plant_type,
+          capacity_mw,
+          commissioning_year,
+          lat,
+          lon
+        FROM historical_plants
+        ${whereClause}
+        ORDER BY ${orderByExpr}`;
+      queryParams = plantType ? [plantType] : [];
+    } else {
+      queryParams = plantType ? [plantType, limit, offset] : [limit, offset];
+      const limitIdx = plantType ? '$2' : '$1';
+      const offsetIdx = plantType ? '$3' : '$2';
+      plantsQuerySql = `SELECT
           id,
           name,
           plant_type,
@@ -755,9 +771,11 @@ router.get('/historical-plants', async (req, res) => {
         FROM historical_plants
         ${whereClause}
         ORDER BY ${orderByExpr}
-        LIMIT ${limitIdx} OFFSET ${offsetIdx}`,
-        queryParams
-      ),
+        LIMIT ${limitIdx} OFFSET ${offsetIdx}`;
+    }
+
+    const [plantsResult, countsResult] = await Promise.all([
+      pool.query(plantsQuerySql, queryParams),
       pool.query(
         `SELECT plant_type, COUNT(*)::integer AS cnt
         FROM historical_plants
@@ -780,10 +798,11 @@ router.get('/historical-plants', async (req, res) => {
       total,
       counts_by_type: countsByType,
       type: plantType,
+      for_map: forMap,
       sort: rawSort,
       order: rawOrder,
-      limit,
-      offset,
+      limit: forMap ? total : limit,
+      offset: forMap ? 0 : offset,
     });
   } catch (err) {
     console.error('Failed to fetch historical plants:', err.message);

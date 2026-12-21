@@ -2950,3 +2950,119 @@ a {
   font-size: 1.6rem;
   color: var(--ink);
 }
+
+/* ==========================================================================
+   Real Plants Browser — List/Map View Toggle & Clustered Map
+   ========================================================================== */
+
+.plants-right-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+}
+
+.plants-view-toggle {
+  display: inline-flex;
+  padding: 3px;
+  border: 1px solid var(--border-stone);
+  border-radius: var(--radius-md);
+  background: var(--bg-sand);
+  gap: 2px;
+}
+
+.plants-view-btn {
+  border: none;
+  background: transparent;
+  padding: 6px 14px;
+  border-radius: var(--radius-sm);
+  font-family: var(--font-body);
+  font-size: 0.83rem;
+  font-weight: 600;
+  color: var(--ink-muted);
+  cursor: pointer;
+  transition: background-color 130ms ease, color 130ms ease;
+}
+
+.plants-view-btn:hover {
+  color: var(--ink);
+}
+
+.plants-view-btn.active {
+  background: var(--chrome-obsidian);
+  color: var(--chrome-ink);
+}
+
+.plants-map-card {
+  background: var(--surface-paper);
+  border: 1px solid var(--border-stone);
+  border-radius: var(--radius-xl);
+  box-shadow: var(--shadow-card);
+  overflow: hidden;
+}
+
+.plants-map-area {
+  height: 620px;
+  min-height: 500px;
+  position: relative;
+}
+
+.plants-map-area .leaflet-container.leaflet-full {
+  min-height: 500px;
+}
+
+.plant-marker-icon-wrapper,
+.plant-cluster-icon-wrapper {
+  background: transparent;
+  border: none;
+}
+
+.plant-marker-dot {
+  display: block;
+  border-radius: 999px;
+  border: 2px solid #faf7f1;
+  box-shadow: 0 1px 4px rgba(30, 29, 25, 0.35);
+  transition: transform 120ms ease;
+}
+
+.plant-marker-dot:hover {
+  transform: scale(1.22);
+}
+
+.plant-cluster-badge {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 999px;
+  border: 2.5px solid #faf7f1;
+  font-family: var(--font-mono);
+  font-size: 0.76rem;
+  font-weight: 700;
+  box-shadow: 0 4px 12px rgba(30, 29, 25, 0.28);
+  font-variant-numeric: tabular-nums;
+}
+
+.plants-map-legend {
+  width: 210px;
+  left: 14px;
+  bottom: 20px;
+}
+
+.plants-detail-panel {
+  width: 340px;
+  bottom: auto;
+  max-height: calc(100% - 28px);
+}
+
+.plants-detail-type-row {
+  display: flex;
+  align-items: center;
+}
+
+.plants-analyze-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  text-decoration: none;
+  width: 100%;
+}

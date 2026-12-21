@@ -754,8 +754,32 @@ Built on top of the locked Stitch warm earth-tone design system (`Fraunces` + `M
    - `GET /api/historical-plants/nearby-or-similar`: **PASS** across Mode 2 seeded cells (`#7 Bhadla` Solar -> `Nokh 10.77 km`, `#27 Rayalaseema` Wind -> `Thimmapuram 28.62 km`, `#23 Teesta` Hydro -> `TEESTA-III 11.26 km`, `#26 Vidarbha` Nuclear -> `KAKRAPARA 539.02 km`) and Mode 1 live `Nagpur` (`search 230 ms` -> `reverse 929 ms` -> `score-point 1352 ms` [`solar=75.79, wind=54.4, hydro=50.8, nuclear=EXCL`] -> nearby Solar `Katol - Citra 53.11 km`), plus `400` validation guards.
    - Vite SPA routes (`/`, `/plants`, `/explore`, `/explore/report`, `/about`): all **HTTP 200**.
 
+### 27. `/plants` Clustered Map View & "Analyze This Site" Mode 1 Handoff
+Added a clustered Leaflet map view to `/plants` reusing PowerSite's Stitch earth-tone palette, `PLANT_THEME` colors, and Mode 1 confirmation/live-scoring flow without duplicating logic or breaking the existing paginated List view:
+1. **Backend Endpoint Update ([backend/src/routes/api.js](file:///c:/Users/shiva/OneDrive/Desktop/tech/PowerSite/backend/src/routes/api.js))**:
+   - Extended `GET /api/historical-plants` with optional `for_map=true` (also accepts `for_map=1`), returning all matching rows (`id`, `name`, `plant_type`, `capacity_mw`, `commissioning_year`, `lat`, `lon`) without pagination (max `1,201` total) plus `for_map: true` and `counts_by_type`.
+   - Kept existing default-`50` paginated behavior (`limit` capped at `200`, `offset`, `sort`, `order`) completely unchanged for List view.
+   - Restarted the Express backend process on port `3001` cleanly (`task-274`).
+2. **New Dependency Added ([frontend/package.json](file:///c:/Users/shiva/OneDrive/Desktop/tech/PowerSite/frontend/package.json))**:
+   - Installed **`leaflet.markercluster` (`2.0.0`)** (ESM export `MarkerClusterGroup` + `dist/MarkerCluster.Default.css`) for smooth clustering of up to `1,201` real plant markers with zero React 19 / `react-leaflet` 5 peer-dependency conflicts.
+3. **Frontend — `/plants` List/Map Toggle & Clustered Map ([PlantsPage.jsx](file:///c:/Users/shiva/OneDrive/Desktop/tech/PowerSite/frontend/src/pages/PlantsPage.jsx), [api.js](file:///c:/Users/shiva/OneDrive/Desktop/tech/PowerSite/frontend/src/api.js), [App.css](file:///c:/Users/shiva/OneDrive/Desktop/tech/PowerSite/frontend/src/App.css))**:
+   - Added `forMap` flag to `fetchHistoricalPlants()` in [api.js](file:///c:/Users/shiva/OneDrive/Desktop/tech/PowerSite/frontend/src/api.js).
+   - Added **List / Map** view toggle inside the toolbar (existing paginated table in List view unchanged; sort dropdown hides cleanly in Map view).
+   - In Map view: full-width Leaflet map of India (`PlantClusterLayer` wrapping `new MarkerClusterGroup(...)` with `chunkedLoading`, `zoomToBoundsOnClick`, `spiderfyOnMaxZoom`, `showCoverageOnHover: false`), marker colors pulled directly from `PLANT_THEME` (Solar `#C88719`, Wind `#557B59`, Hydro `#1D6B6E`, Nuclear `#B04E35`), custom earth-tone cluster badges (active plant-type color when filtered, warm obsidian `#23211C` for All), bottom-left plant-type count legend, and dynamic type-pill filtering (closing side panel if active filter excludes the selected plant).
+   - Clicking an individual marker highlights it and opens a floating warm paper side panel matching Explore's `.detail-panel` style: plant name, type chip with color dot, capacity (MW), commissioning year, exact 6-decimal coordinates, and **`Analyze This Site →`** button linking to `/explore?mode=location&lat=...&lon=...&label=...` (plus router `state.preselectLocation`).
+4. **Frontend — Explore Mode 1 Reuse ([ExplorePage.jsx](file:///c:/Users/shiva/OneDrive/Desktop/tech/PowerSite/frontend/src/pages/ExplorePage.jsx))**:
+   - Added a `useEffect` guarded by `prefillHandledKeyRef` that reads incoming `lat`/`lon`/`label` query params (or `location.state.preselectLocation`) in `mode=location` and calls the existing `beginPendingSelection(lat, lon, { initialName, fitMap: true })` directly — reusing Mode 1's exact ~50 km dashed box, reverse-geocode lookup, **Confirm & Analyze** gate, and live `POST /api/score-point` engine without duplicating code.
+   - Explore Mode 1 search, Mode 2 filtering, and Full Site Report (`/explore/report`) remain unchanged.
+5. **Verification Results & Honest Pending Live Test**:
+   - `node -c backend/src/routes/api.js`: **PASS**.
+   - `npm --prefix frontend run build`: **PASS** (`dist/` built cleanly in `522 ms`, `0` errors; minor Vite chunk-size warning at `544 kB`).
+   - Validation `400` checks on live Express server (`:3001`): **PASS** (`bad type`, `bad sort`, `bad order`, `bad limit`, `bad offset`, `bad type w/ for_map=true`).
+   - Vite SPA routes (`/`, `/plants`, `/explore`, `/explore/report`, `/about`): all **HTTP 200**.
+   - Static wiring checks: confirmed `PLANT_THEME` reuse, `MarkerClusterGroup` integration, `analyze-this-site-btn` handoff, and `beginPendingSelection` reuse in `ExplorePage`.
+   - **Pending live DB/scoring test (Docker Desktop stopped)**: Live queries for `GET /api/historical-plants?for_map=true` (`1,201` rows across All/Solar/Wind/Hydro/Nuclear) and end-to-end Mode 1 live scoring of 1 plant per type could not be executed in this turn because Docker Desktop is not running (`npipe:////./pipe/dockerDesktopLinuxEngine` missing, so `powersite-postgis` `:5432` and `powersite-scoring-service` `:8000` are offline). Once Docker Desktop is started and `docker compose up -d` is run, those 4-type live checks can be executed immediately.
+
 ## In Progress
-- All planned Part A & Part B features implemented and API/build verified; awaiting optional interactive browser spot-check (`DevToolsActivePort` not active on this machine).
+- `/plants` clustered map view and "Analyze This Site" Mode 1 handoff are built and validated statically; awaiting Docker Desktop startup to run live DB `for_map=true` and 4-type Mode 1 live-scoring tests (and interactive browser spot-check).
 
 ## Known Issues / Weak Points
 - **Documented & Closed Modeling Limitations** *(explicitly accepted for v1 rather than left open)*:
